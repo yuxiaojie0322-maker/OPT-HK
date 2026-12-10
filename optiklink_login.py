@@ -108,6 +108,19 @@ def tg_send(title: str, content: str):
 # ─────────────────────────────────────────────────────────────
 # 登录核心流程
 # ─────────────────────────────────────────────────────────────
+def request_with_retry(session, method, url, retries=3, delay=3, **kwargs):
+    """对瞬态网络异常（如 ConnectionResetError）进行自动重试"""
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            return session.request(method, url, **kwargs)
+        except (_req.exceptions.ConnectionError, _req.exceptions.Timeout) as e:
+            last_err = e
+            print(f"    ⚠️ 请求异常 (第{attempt}/{retries}次): {e}")
+            if attempt < retries:
+                time.sleep(delay)
+    raise last_err
+
 def discover_oauth_params(session):
     params = {
         "client_id": DISCORD_CLIENT_ID,
@@ -116,7 +129,7 @@ def discover_oauth_params(session):
         "scope": "identify email guilds",
     }
     print("[A] 探测 OAuth 参数...")
-    r = session.get("https://optiklink.net/auth", timeout=15, headers=HEADERS_BROWSER, allow_redirects=True)
+    r = request_with_retry(session, "GET", "https://optiklink.net/auth", timeout=15, headers=HEADERS_BROWSER, allow_redirects=True)
     print(f"    状态码: {r.status_code} 最终URL: {mask_url(r.url)}")
     found = False
     for pat in [r'https?://discord\.com(?:/api)?/oauth2/authorize[^\s\'"<>\\]+']:
@@ -178,10 +191,12 @@ def discord_authorize(session, oauth_params):
         "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIn0=",
     }
     
-    r = session.post("https://discord.com/api/v10/oauth2/authorize",
-                     params=post_params,
-                     json={"authorize": True, "permissions": "0"},
-                     headers=headers, timeout=15, allow_redirects=False)
+    r = request_with_retry(
+        session, "POST", "https://discord.com/api/v10/oauth2/authorize",
+        params=post_params,
+        json={"authorize": True, "permissions": "0"},
+        headers=headers, timeout=15, allow_redirects=False,
+    )
     print(f"    Discord 状态: {r.status_code}")
     
     if r.status_code == 200:

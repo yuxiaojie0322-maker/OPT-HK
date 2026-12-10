@@ -45,14 +45,14 @@ jobs:
           VLESS_NODE: ${{ secrets.VLESS_NODE }}
         run: |
           set -euo pipefail
-          trap 'rm -f xray.zip xray config.json xray.log' EXIT
 
           # 安装工具
           sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq jq netcat-openbsd >/dev/null 2>&1
 
-          # 下载 Xray
-          curl -sL --fail -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          unzip -q xray.zip xray && chmod +x xray
+          # 下载并安装 Xray 至系统可执行目录，避免因目录或 Trap 误删
+          curl -sL --fail -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          sudo unzip -q -o /tmp/xray.zip xray -d /usr/local/bin/ && sudo chmod +x /usr/local/bin/xray
+          rm -f /tmp/xray.zip
 
           # 检查 VLESS_NODE
           if [ -z "$VLESS_NODE" ]; then
@@ -61,29 +61,28 @@ jobs:
           fi
           echo "🔄 正在解析 VLESS 链接..."
 
-          # 生成配置（引用外部脚本）
-          python3 generate_xray_config.py > config.json
+          # 生成配置到 /tmp
+          python3 generate_xray_config.py > /tmp/xray_config.json
 
           # 验证配置
-          if ! jq . config.json >/dev/null 2>&1; then
+          if ! jq . /tmp/xray_config.json >/dev/null 2>&1; then
             echo "❌ 生成的配置无效"
-            cat config.json
+            cat /tmp/xray_config.json
             exit 1
           fi
           
-          NODE_ADDR=$(jq -r '.outbounds[0].settings.vnext[0].address' config.json)
-          NODE_PORT=$(jq -r '.outbounds[0].settings.vnext[0].port' config.json)
+          NODE_ADDR=$(jq -r '.outbounds[0].settings.vnext[0].address' /tmp/xray_config.json)
+          NODE_PORT=$(jq -r '.outbounds[0].settings.vnext[0].port' /tmp/xray_config.json)
           echo "✅ 配置生成成功: ${NODE_ADDR}:${NODE_PORT}"
 
-          # 启动 Xray
-          ./xray run -c config.json > xray.log 2>&1 &
-          XRAY_PID=$!
-          echo "XRAY_PID=$XRAY_PID" >> $GITHUB_ENV
+          # 守护进程模式启动 Xray (nohup + disown 防止 shell 退出时 SIGHUP 中断)
+          nohup /usr/local/bin/xray run -c /tmp/xray_config.json > /tmp/xray.log 2>&1 &
+          disown
 
           # 等待端口就绪
           for i in {1..30}; do
             if nc -z 127.0.0.1 10808 2>/dev/null; then
-              echo "✅ 代理端口已就绪 (耗时 ${i} 秒)"
+              echo "✅ 代理本地端口已就绪 (耗时 ${i} 秒)"
               break
             fi
             sleep 1
@@ -91,17 +90,19 @@ jobs:
           
           if ! nc -z 127.0.0.1 10808 2>/dev/null; then
             echo "❌ 端口未就绪，Xray 日志："
-            tail -20 xray.log
+            cat /tmp/xray.log
             exit 1
           fi
 
-          # 测试代理
-          echo "🔄 测试代理连接..."
-          PROXY_IP=$(curl -s --max-time 10 --socks5 127.0.0.1:10808 ifconfig.me 2>/dev/null || echo "")
+          # 测试代理连接
+          echo "🔄 测试代理出口连接..."
+          PROXY_IP=$(curl -s --max-time 15 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org || echo "")
           if [ -n "$PROXY_IP" ]; then
-            echo "✅ 代理工作正常，出口 IP: $PROXY_IP"
+            echo "✅ 代理工作正常，真实出口 IP: $PROXY_IP"
           else
-            echo "⚠️ 代理测试失败（可能目标网站不可达，继续执行）"
+            echo "❌ 代理出口测试失败，请检查节点是否可用！Xray 日志："
+            tail -n 30 /tmp/xray.log
+            exit 1
           fi
 
       - name: 执行自动登录+服务器保活脚本
@@ -113,7 +114,7 @@ jobs:
           DISCORD_CLIENT_ID:    ${{ secrets.DISCORD_CLIENT_ID }}
           DISCORD_REDIRECT_URI: ${{ secrets.DISCORD_REDIRECT_URI }}
           EXPIRE_DATE:          ${{ secrets.EXPIRE_DATE }}
-          PROXY_URL:            'socks5://127.0.0.1:10808'
+          PROXY_URL:            'socks5h://127.0.0.1:10808'
           PANEL_API_KEY:        ${{ secrets.PANEL_API_KEY }}
           PANEL_SERVER_ID:      ${{ secrets.PANEL_SERVER_ID }}
           PANEL_URL:            "https://control.optiklink.net"
