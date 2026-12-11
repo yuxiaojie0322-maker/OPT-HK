@@ -40,6 +40,10 @@ PANEL_API_KEY       = os.environ.get("PANEL_API_KEY", "")
 PANEL_SERVER_ID     = os.environ.get("PANEL_SERVER_ID", "")
 SERVER_START_WAIT   = int(os.environ.get("SERVER_START_WAIT", "60"))
 PROXY_URL           = os.environ.get("PROXY_URL", "")
+# 卡死检测：state=starting 时每隔 STUCK_CHECK_INTERVAL 秒探一次资源，
+# 连续 STUCK_CHECK_ROUNDS 轮 CPU/内存全 0 就判定容器卡死，改发 restart。
+STUCK_CHECK_INTERVAL = int(os.environ.get("STUCK_CHECK_INTERVAL", "15"))
+STUCK_CHECK_ROUNDS   = int(os.environ.get("STUCK_CHECK_ROUNDS", "4"))
 
 # 硬编码后备参数（从成功的登录链接中提取）
 FALLBACK_CLIENT_ID = "933437142254887052"
@@ -478,12 +482,18 @@ def get_server_identifier(session):
         raise RuntimeError("无服务器")
     return servers[0]["attributes"]["identifier"]
 
-def get_server_status(session, identifier):
+def get_server_resources(session, identifier):
+    """返回 (state, memory_bytes, cpu_absolute)。
+    Pterodactyl 的 resources 接口同时给出状态和实时资源。"""
     r = session.get(f"{PANEL_URL}/api/client/servers/{identifier}/resources",
                     headers=panel_headers(), timeout=15)
     if r.status_code != 200:
         raise RuntimeError(f"状态查询失败 HTTP {r.status_code}")
-    return r.json()["attributes"]["current_state"]
+    a = r.json()["attributes"]
+    res = a.get("resources") or {}
+    return (a.get("current_state", "unknown"),
+            res.get("memory_bytes", 0) or 0,
+            res.get("cpu_absolute", 0) or 0)
 
 def send_power_action(session, identifier, action):
     r = session.post(f"{PANEL_URL}/api/client/servers/{identifier}/power",
@@ -501,26 +511,51 @@ def check_and_start_server(session):
     try:
         identifier = get_server_identifier(session)
         result["server_id"] = identifier
-        status = get_server_status(session, identifier)
-        result["status_before"] = status
-        print(f"    服务器 {identifier} 当前状态: {status}")
-        if status.lower() == "offline":
+        state, mem, cpu = get_server_resources(session, identifier)
+        result["status_before"] = state
+        print(f"    服务器 {identifier} 当前状态: {state} (mem={mem/1024**2:.0f}MB cpu={cpu:.1f}%)")
+
+        if state.lower() == "offline":
             print("    ▶️ 检测到 offline，发送 start 指令...")
             send_power_action(session, identifier, "start")
             result["action_taken"] = "start"
+        elif state.lower() == "starting":
+            # 卡死判定：state=starting 但内存/CPU 长时间全 0，说明容器根本没跑起来。
+            # 常见成因是上一轮内存打满被 OOM，Pterodactyl 停在 starting 不动，
+            # 里面的 agent（如哪吒）自然起不来。只发 start 对已卡住的容器无效，
+            # 必须 restart 才能重新拉起。
+            stuck = True
+            for i in range(STUCK_CHECK_ROUNDS):
+                time.sleep(STUCK_CHECK_INTERVAL)
+                s2, m2, c2 = get_server_resources(session, identifier)
+                print(f"      探活 {i+1}/{STUCK_CHECK_ROUNDS}: state={s2} mem={m2/1024**2:.0f}MB cpu={c2:.1f}%")
+                if s2.lower() == "running" or m2 > 0 or c2 > 0:
+                    stuck = False
+                    break
+                if s2.lower() == "offline":
+                    break
+            if stuck:
+                print("    ⚠️ starting 但资源全 0 —— 判定容器卡死，发送 restart...")
+                send_power_action(session, identifier, "restart")
+                result["action_taken"] = "restart"
+            else:
+                print("    ✅ 正在启动中，资源已动，等待完成")
+                result["status_after"] = "starting"
+        else:
+            result["status_after"] = state
+            print("    ✅ 服务器在线，无需启动")
+
+        if result["action_taken"] in ("start", "restart"):
             deadline = time.time() + SERVER_START_WAIT
             while time.time() < deadline:
                 time.sleep(5)
-                new_status = get_server_status(session, identifier)
-                if new_status.lower() in ("starting", "running"):
-                    result["status_after"] = new_status
+                new_state, _, _ = get_server_resources(session, identifier)
+                if new_state.lower() in ("starting", "running"):
+                    result["status_after"] = new_state
                     break
             else:
-                result["status_after"] = get_server_status(session, identifier)
-            print(f"    启动后状态: {result['status_after']}")
-        else:
-            result["status_after"] = status
-            print("    ✅ 服务器在线，无需启动")
+                result["status_after"] = get_server_resources(session, identifier)[0]
+            print(f"    操作后状态: {result['status_after']}")
     except Exception as e:
         result["error"] = str(e)
         print(f"    ❌ 保活失败: {e}")
