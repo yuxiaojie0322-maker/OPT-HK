@@ -21,13 +21,14 @@ jobs:
           python3 generate_xray_config.py > /tmp/c.json
           nohup xray run -c /tmp/c.json > /tmp/x.log 2>&1 &
           for i in $(seq 1 30); do nc -z 127.0.0.1 10808 && break; sleep 1; done
-      - name: 检查 server.jar 完整性
+      - name: 读控制台日志(websocket)
         env:
           K: ${{ secrets.PANEL_API_KEY }}
           SID: ${{ secrets.PANEL_SERVER_ID }}
         run: |
+          pip install -q websocket-client
           python3 - <<'PY'
-          import os,json,urllib.request,urllib.error
+          import os,json,time,urllib.request,urllib.error
           K=os.environ.get("K","");SID=os.environ.get("SID","")
           PX="socks5h://127.0.0.1:10808"
           H={"Authorization":f"Bearer {K}","Accept":"application/vnd.pterodactyl.v1+json","User-Agent":"Mozilla/5.0 Chrome/131.0.0.0"}
@@ -40,24 +41,38 @@ jobs:
           if not SID:
               d=call("/api/client");s=d.get("data",[])
               if s: SID=s[0]["attributes"]["identifier"]
-          print("=== 全部文件(递归) ===")
-          def ls(path,depth=0):
-              d=call(f"/api/client/servers/{SID}/files/list?directory={urllib.parse.quote(path)}")
-              for f in d.get("data",[]):
-                  a=f["attributes"]
-                  print("  "*depth+f"  {a['name']:<32} {'DIR' if not a['is_file'] else str(a['size'])+'B'}  {a.get('modified_at','')[:19]}")
-                  if not a['is_file'] and depth<1 and a['name'] not in ('node_modules',):
-                      ls(path.rstrip('/')+'/'+a['name'],depth+1)
-          import urllib.parse
-          ls("/")
-          print("\n=== server.jar 前 8 字节 ===")
+          ws=call(f"/api/client/servers/{SID}/websocket")
+          print("ws token resp:", json.dumps(ws)[:300])
+          tok=ws.get("data",{}).get("token")
+          if not tok: print("无 token，退出"); raise SystemExit
+          import websocket
+          sock=f"wss://control.optiklink.net/api/client/servers/{SID}/ws"
+          # socks 代理 for websocket
+          wsapp=websocket.WebSocket()
           try:
-              u=call(f"/api/client/servers/{SID}/files/download?file=/server.jar")
-              url=u.get("attributes",{}).get("url")
-              print("  signed url:", "ok" if url else u)
-              if url:
-                  req=urllib.request.Request(url)
-                  data=op.open(req,timeout=60).read(16)
-                  print("  magic:", data[:8], "| is_zip:", data[:2]==b"PK")
-          except Exception as e: print("  ❌",type(e).__name__,e)
+              wsapp.connect(sock, header=[f"Authorization: Bearer {tok}"], timeout=30,
+                            http_proxy_host="127.0.0.1", http_proxy_port=10808,
+                            proxy_type="socks5h")
+          except Exception as e:
+              print("connect err:",type(e).__name__,e)
+              # 退回：先发 start，再抓
+              print("尝试先 power start 再抓")
+              call(f"/api/client/servers/{SID}/power")
+              raise SystemExit
+          print("=== 控制台输出 40s ===")
+          wsapp.settimeout(3)
+          end=time.time()+40
+          while time.time()<end:
+              try:
+                  m=wsapp.recv()
+                  if m:
+                      try:
+                          j=json.loads(m)
+                          if j.get("event")=="console output":
+                              for line in j.get("args",[]):
+                                  print("  |",line.rstrip())
+                      except: pass
+              except websocket.WebSocketTimeoutException: continue
+              except Exception as e: print("recv err",type(e).__name__); break
+          wsapp.close()
           PY
