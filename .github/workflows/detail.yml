@@ -21,13 +21,13 @@ jobs:
           python3 generate_xray_config.py > /tmp/c.json
           nohup xray run -c /tmp/c.json > /tmp/x.log 2>&1 &
           for i in $(seq 1 30); do nc -z 127.0.0.1 10808 && break; sleep 1; done
-      - name: 文件列表 + 端口探测
+      - name: 读文件内容 + 端口探测
         env:
           K: ${{ secrets.PANEL_API_KEY }}
           SID: ${{ secrets.PANEL_SERVER_ID }}
         run: |
           python3 - <<'PY'
-          import os,json,urllib.request,urllib.error
+          import os,json,urllib.request,urllib.error,socket
           K=os.environ.get("K","");SID=os.environ.get("SID","")
           PX="socks5h://127.0.0.1:10808"
           H={"Authorization":f"Bearer {K}","Accept":"application/vnd.pterodactyl.v1+json","Content-Type":"application/json","User-Agent":"Mozilla/5.0 Chrome/131.0.0.0"}
@@ -40,15 +40,15 @@ jobs:
           if not SID:
               d=call("/api/client");s=d.get("data",[])
               if s: SID=s[0]["attributes"]["identifier"]
-          print("=== 根目录文件列表 ===")
-          d=call(f"/api/client/servers/{SID}/files/list?directory=/")
-          if "data" in d:
-              for f in d["data"][:30]:
-                  a=f["attributes"]
-                  print(f"  {a['name']:<40} {'DIR' if a['is_file']==False else str(a['size'])+'B'}")
-          else:
-              print("  ",d)
-          print("\n=== startup / 变量 ===")
-          s=call(f"/api/client/servers/{SID}/startup")
-          print(json.dumps(s,ensure_ascii=False)[:800])
+          for fn in ("server.properties","nz333.raw"):
+              print(f"=== {fn} ===")
+              d=call(f"/api/client/servers/{SID}/files/contents?file=/{fn}")
+              print("  ", json.dumps(d,ensure_ascii=False)[:500] if not isinstance(d,str) else d[:500])
+          print("\n=== 端口探测 193.226.78.187:8237 ===")
+          try:
+              s=socket.create_connection(("193.226.78.187",8237),timeout=10);print("  ✅ 端口开放");s.close()
+          except Exception as e: print("  ❌",type(e).__name__,e)
+          print("\n=== 资源再查 ===")
+          r=call(f"/api/client/servers/{SID}/resources")
+          print("  ",json.dumps(r,ensure_ascii=False)[:400])
           PY
