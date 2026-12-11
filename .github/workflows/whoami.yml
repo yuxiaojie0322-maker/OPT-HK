@@ -1,0 +1,29 @@
+name: WHOAMI
+on:
+  workflow_dispatch:
+
+jobs:
+  who:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 查 Discord 身份(只打印 id/用户名，不打印 token)
+        env:
+          T: ${{ secrets.DISCORD_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          tok = os.environ.get("T", "")
+          if not tok:
+              print("NO_TOKEN"); raise SystemExit
+          req = urllib.request.Request(
+              "https://discord.com/api/v10/users/@me",
+              headers={"Authorization": tok,
+                       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"})
+          try:
+              d = json.loads(urllib.request.urlopen(req, timeout=20).read())
+              print("USER_ID:", d.get("id"))
+              print("USERNAME:", d.get("username"))
+              print("GLOBAL_NAME:", d.get("global_name"))
+          except Exception as e:
+              print("ERR:", type(e).__name__, str(e)[:120])
+          PY
