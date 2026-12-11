@@ -4,7 +4,7 @@ on:
 jobs:
   d:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,7 +21,7 @@ jobs:
           python3 generate_xray_config.py > /tmp/c.json
           nohup xray run -c /tmp/c.json > /tmp/x.log 2>&1 &
           for i in $(seq 1 30); do nc -z 127.0.0.1 10808 && break; sleep 1; done
-      - name: 读纯文本文件
+      - name: nz333.raw 全文
         env:
           K: ${{ secrets.PANEL_API_KEY }}
           SID: ${{ secrets.PANEL_SERVER_ID }}
@@ -35,13 +35,10 @@ jobs:
           B="https://control.optiklink.net"
           def raw(p):
               try: return op.open(urllib.request.Request(B+p,headers=H),timeout=30).read().decode("utf-8","replace")
-              except urllib.error.HTTPError as e: return f"HTTP{e.code}: "+e.read().decode()[:150]
+              except urllib.error.HTTPError as e: return f"HTTP{e.code}"
               except Exception as e: return f"ERR {type(e).__name__}"
           if not SID:
               d=json.loads(raw("/api/client"));s=d.get("data",[])
               if s: SID=s[0]["attributes"]["identifier"]
-          for fn in ("/server.properties","/nz333.raw","/static/nz333.raw","/nz333.b64"):
-              print(f"===== {fn} =====")
-              print(raw(f"/api/client/servers/{SID}/files/contents?file={urllib.parse.quote(fn)}")[:700])
-              print()
+          print(raw(f"/api/client/servers/{SID}/files/contents?file=/nz333.raw"))
           PY
