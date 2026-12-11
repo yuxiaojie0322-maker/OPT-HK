@@ -3,8 +3,8 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "stop_start | start | kill_start"
-        default: "stop_start"
+        description: "start | kill | stop"
+        default: "start"
 jobs:
   f:
     runs-on: ubuntu-latest
@@ -25,7 +25,7 @@ jobs:
           python3 generate_xray_config.py > /tmp/c.json
           nohup xray run -c /tmp/c.json > /tmp/x.log 2>&1 &
           for i in $(seq 1 30); do nc -z 127.0.0.1 10808 && break; sleep 1; done
-      - name: 查详情 + 强制重启
+      - name: 查详情 + 动作 + 长轮询
         env:
           K: ${{ secrets.PANEL_API_KEY }}
           SID: ${{ secrets.PANEL_SERVER_ID }}
@@ -33,7 +33,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os,json,time,urllib.request,urllib.error
-          K=os.environ.get("K","");SID=os.environ.get("SID","");ACT=os.environ.get("ACT","stop_start")
+          K=os.environ.get("K","");SID=os.environ.get("SID","");ACT=os.environ.get("ACT","start")
           PX="socks5h://127.0.0.1:10808"
           H={"Authorization":f"Bearer {K}","Accept":"application/vnd.pterodactyl.v1+json","Content-Type":"application/json","User-Agent":"Mozilla/5.0 Chrome/131.0.0.0"}
           op=urllib.request.build_opener(urllib.request.ProxyHandler({"http":PX,"https":PX}))
@@ -46,36 +46,28 @@ jobs:
               except urllib.error.HTTPError as e:
                   return {"_http":e.code,"_body":e.read().decode()[:300]}
               except Exception as e: return {"_err":type(e).__name__,"_m":str(e)[:150]}
-          def st():
+          def res():
               d=call(f"/api/client/servers/{SID}/resources");a=d.get("attributes",{});r=a.get("resources",{})
               return a.get("current_state","?"), r.get("memory_bytes",0), r.get("cpu_absolute",0), r.get("disk_bytes",0)
           if not SID:
               d=call("/api/client");s=d.get("data",[])
               if s: SID=s[0]["attributes"]["identifier"]
-          print("SID:",SID)
-          info=call(f"/api/client/servers/{SID}")
-          at=info.get("attributes",{})
-          print("=== 服务器信息 ===")
-          print("  name:",at.get("name"),"| suspended:",at.get("is_suspended"),"| node:",at.get("node"))
-          lim=at.get("limits",{});print("  limits:",lim)
-          print("  state:",st())
-          # 动作
-          seq = {"stop_start":["stop","start"],"start":["start"],"kill_start":["kill","start"]}.get(ACT,["stop","start"])
-          for sig in seq:
-              print(f"=== power {sig} ===")
-              r=call(f"/api/client/servers/{SID}/power","POST",{"signal":sig})
-              print("  resp:",r if r else "(204 ok)")
-              if sig=="stop":
-                  for _ in range(20):
-                      time.sleep(3)
-                      s=st()[0]
-                      if s.lower()=="offline": break
-                  print("  stop 后 state:",st()[0])
-              time.sleep(3)
-          print("=== 轮询 10 分钟 ===")
-          for i in range(30):
-              s,m,c,dsk=st()
-              print(f"[{i*20:>4}s] state={s:<10} mem={m/1024**2:>6.0f}MB cpu={c:>5.1f}% disk={dsk/1024**3:>5.1f}G")
-              if s.lower()=="running" and m>0: print("✅ 起来了"); break
+          info=call(f"/api/client/servers/{SID}").get("attributes",{})
+          print("name:",info.get("name"),"| node:",info.get("node"),"| suspended:",info.get("is_suspended"))
+          print("limits:",info.get("limits"))
+          print("utilization:",info.get("utilization"))
+          st,_,_,dsk=res()
+          print(f"当前: state={st} disk={dsk/1024**3:.2f}G / 限额4G")
+          print(f"=== power {ACT} ===")
+          print("  resp:",call(f"/api/client/servers/{SID}/power","POST",{"signal":ACT}) or "(204)")
+          print("=== 轮询 12 分钟 ===")
+          last=None
+          for i in range(36):
+              s,m,c,d=res()
+              if s!=last or i%3==0:
+                  print(f"[{i*20:>4}s] state={s:<10} mem={m/1024**2:>6.0f}MB cpu={c:>5.1f}% disk={d/1024**3:>5.2f}G")
+                  last=s
+              if s.lower()=="running" and m>0:
+                  print("✅ 起来了"); break
               time.sleep(20)
           PY
