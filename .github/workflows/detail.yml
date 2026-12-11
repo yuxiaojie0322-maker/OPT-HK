@@ -21,40 +21,43 @@ jobs:
           python3 generate_xray_config.py > /tmp/c.json
           nohup xray run -c /tmp/c.json > /tmp/x.log 2>&1 &
           for i in $(seq 1 30); do nc -z 127.0.0.1 10808 && break; sleep 1; done
-      - name: uptime 观察 + 端口指纹
+      - name: 检查 server.jar 完整性
         env:
           K: ${{ secrets.PANEL_API_KEY }}
           SID: ${{ secrets.PANEL_SERVER_ID }}
         run: |
           python3 - <<'PY'
-          import os,json,time,urllib.request,urllib.error,socket,struct
+          import os,json,urllib.request,urllib.error
           K=os.environ.get("K","");SID=os.environ.get("SID","")
           PX="socks5h://127.0.0.1:10808"
-          H={"Authorization":f"Bearer {K}","Accept":"application/vnd.pterodactyl.v1+json","Content-Type":"application/json","User-Agent":"Mozilla/5.0 Chrome/131.0.0.0"}
+          H={"Authorization":f"Bearer {K}","Accept":"application/vnd.pterodactyl.v1+json","User-Agent":"Mozilla/5.0 Chrome/131.0.0.0"}
           op=urllib.request.build_opener(urllib.request.ProxyHandler({"http":PX,"https":PX}))
           B="https://control.optiklink.net"
           def call(p):
               try: return json.loads(op.open(urllib.request.Request(B+p,headers=H),timeout=30).read() or b"{}")
-              except urllib.error.HTTPError as e: return {"_http":e.code}
+              except urllib.error.HTTPError as e: return {"_http":e.code,"_body":e.read().decode()[:200]}
               except Exception as e: return {"_err":type(e).__name__}
           if not SID:
               d=call("/api/client");s=d.get("data",[])
               if s: SID=s[0]["attributes"]["identifier"]
-          print("=== uptime 观察 3 分钟 ===")
-          for i in range(9):
-              a=call(f"/api/client/servers/{SID}/resources").get("attributes",{})
-              r=a.get("resources",{})
-              print(f"[{i*20:>3}s] state={a.get('current_state')} uptime={r.get('uptime',0)}ms mem={r.get('memory_bytes',0)} cpu={r.get('cpu_absolute',0)}")
-              time.sleep(20)
-          print("\n=== MC 握手探测 193.226.78.187:8237 ===")
+          print("=== 全部文件(递归) ===")
+          def ls(path,depth=0):
+              d=call(f"/api/client/servers/{SID}/files/list?directory={urllib.parse.quote(path)}")
+              for f in d.get("data",[]):
+                  a=f["attributes"]
+                  print("  "*depth+f"  {a['name']:<32} {'DIR' if not a['is_file'] else str(a['size'])+'B'}  {a.get('modified_at','')[:19]}")
+                  if not a['is_file'] and depth<1 and a['name'] not in ('node_modules',):
+                      ls(path.rstrip('/')+'/'+a['name'],depth+1)
+          import urllib.parse
+          ls("/")
+          print("\n=== server.jar 前 8 字节 ===")
           try:
-              s=socket.create_connection(("193.226.78.187",8237),timeout=10)
-              host=b"193.226.78.187"
-              payload=b"\x00"+bytes([0xfe,0x01])+b"\xfa"+"MC|PingHost".encode("utf-16-be")
-              data=struct.pack(">b",len(host))+host+struct.pack(">H",8237)+payload
-              s.sendall(struct.pack(">b",len(data))+data)
-              resp=s.recv(1024)
-              print("  MC 响应:",resp[:200])
-              s.close()
+              u=call(f"/api/client/servers/{SID}/files/download?file=/server.jar")
+              url=u.get("attributes",{}).get("url")
+              print("  signed url:", "ok" if url else u)
+              if url:
+                  req=urllib.request.Request(url)
+                  data=op.open(req,timeout=60).read(16)
+                  print("  magic:", data[:8], "| is_zip:", data[:2]==b"PK")
           except Exception as e: print("  ❌",type(e).__name__,e)
           PY
