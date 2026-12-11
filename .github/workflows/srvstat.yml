@@ -1,0 +1,71 @@
+name: SRVSTAT
+on:
+  workflow_dispatch:
+
+jobs:
+  stat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 起代理
+        env:
+          VLESS_NODE: ${{ secrets.VLESS_NODE }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq jq unzip netcat-openbsd >/dev/null 2>&1
+          curl -sL --fail -o /tmp/x.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          sudo unzip -q -o /tmp/x.zip xray -d /usr/local/bin/ && sudo chmod +x /usr/local/bin/xray
+          python3 generate_xray_config.py > /tmp/c.json
+          nohup xray run -c /tmp/c.json > /tmp/x.log 2>&1 &
+          for i in $(seq 1 30); do nc -z 127.0.0.1 10808 && break; sleep 1; done
+          echo "出口: $(curl -s --max-time 20 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org)"
+
+      - name: 轮询服务器真实状态 5 分钟
+        env:
+          PANEL_API_KEY: ${{ secrets.PANEL_API_KEY }}
+          PANEL_SERVER_ID: ${{ secrets.PANEL_SERVER_ID }}
+          K: ${{ secrets.PANEL_API_KEY }}
+          SID: ${{ secrets.PANEL_SERVER_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, json, time, urllib.request, urllib.error
+          K = os.environ.get("K", ""); SID = os.environ.get("SID", "")
+          PX = "socks5h://127.0.0.1:10808"
+          H = {"Authorization": f"Bearer {K}",
+               "Accept": "application/vnd.pterodactyl.v1+json",
+               "Content-Type": "application/json",
+               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"}
+          op = urllib.request.build_opener(urllib.request.ProxyHandler({"http": PX, "https": PX}))
+          BASE = "https://control.optiklink.net"
+          def get(path):
+              r = urllib.request.Request(BASE + path, headers=H)
+              try:
+                  return json.loads(op.open(r, timeout=25).read())
+              except urllib.error.HTTPError as e:
+                  return {"_http": e.code, "_body": e.read().decode()[:200]}
+              except Exception as e:
+                  return {"_err": type(e).__name__, "_msg": str(e)[:150]}
+          if not SID:
+              d = get("/api/client")
+              srv = d.get("data", [])
+              print("服务器列表:", [(s["attributes"]["identifier"], s["attributes"]["name"]) for s in srv])
+              if srv: SID = srv[0]["attributes"]["identifier"]
+          print("SID =", SID)
+          print("\n=== 轮询 5 分钟（每 20s）===")
+          for i in range(15):
+              d = get(f"/api/client/servers/{SID}/resources")
+              a = d.get("attributes", {})
+              st = a.get("current_state", "?")
+              res = a.get("resources", {})
+              mem = res.get("memory_bytes", 0) / 1024**3
+              cpu = res.get("cpu_absolute", 0)
+              disk = res.get("disk_bytes", 0) / 1024**3
+              up = a.get("is_suspended")
+              print(f"[{i*20:>3}s] state={st:<10} cpu={cpu:>6.1f}% mem={mem:>5.2f}G disk={disk:>6.1f}G suspended={up} {d.get('_http') or d.get('_err') or ''}")
+              time.sleep(20)
+          PY
