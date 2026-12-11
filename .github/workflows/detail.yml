@@ -26,7 +26,7 @@ jobs:
           K: ${{ secrets.PANEL_API_KEY }}
           SID: ${{ secrets.PANEL_SERVER_ID }}
         run: |
-          pip install -q websocket-client
+          pip install -q websocket-client pysocks
           python3 - <<'PY'
           import os,json,time,urllib.request,urllib.error
           K=os.environ.get("K","");SID=os.environ.get("SID","")
