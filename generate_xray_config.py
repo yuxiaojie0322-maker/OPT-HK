@@ -6,6 +6,7 @@
 import urllib.parse
 import json
 import os
+import re
 import sys
 
 def parse_vless(vless_url):
@@ -163,12 +164,16 @@ def generate_xray_config(vless_url):
             reality_settings["alpn"] = [a for a in node["alpn"].split(",") if a]
         config["outbounds"][0]["streamSettings"]["realitySettings"] = reality_settings
     elif not node["security"]:
-        # 链接没写 security：xray 会以 "vless without TLS or other encryption is prohibited"
-        # 直接拒绝启动。早报错，别等到 nohup 之后才在日志里发现。
-        raise ValueError(
-            "VLESS 链接缺少 security 参数（tls/reality/none）。"
-            "纯 VLESS 无加密已被 xray 禁止，请检查节点链接。"
-        )
+        # 链接没写 security：xray 只禁止「公网 IP + 无加密」，
+        # 域名或内网地址是允许的（"unless the server address is a private IP or domain"）。
+        # 只有公网 IP 才需要提前报错，别把合法的域名节点也拦掉。
+        addr = node["address"]
+        is_ip = bool(re.fullmatch(r'[\d.]+|\[?[0-9a-fA-F:]+\]?', addr))
+        if is_ip:
+            raise ValueError(
+                f"VLESS 链接缺少 security 参数，且地址是公网 IP ({addr})。"
+                "xray 禁止公网 IP 上的明文 VLESS，请补 security=tls/reality。"
+            )
 
     return config
 

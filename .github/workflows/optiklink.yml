@@ -51,7 +51,7 @@ jobs:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           BOT_TOKEN:     ${{ secrets.BOT_TOKEN }}
           CHAT_ID:       ${{ secrets.CHAT_ID }}
-          VLESS_NODE:    ${{ secrets.VLESS_NODE }}
+          VLESS_NODE:    ${{ secrets.VLESS_NODE_TEST != '' && secrets.VLESS_NODE_TEST || secrets.VLESS_NODE }}
         run: |
           set -uo pipefail
           fail=0
@@ -63,7 +63,7 @@ jobs:
 
       - name: 启动 Xray 代理
         env:
-          VLESS_NODE: ${{ secrets.VLESS_NODE }}
+          VLESS_NODE: ${{ secrets.VLESS_NODE_TEST != '' && secrets.VLESS_NODE_TEST || secrets.VLESS_NODE }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq >/dev/null 2>&1
