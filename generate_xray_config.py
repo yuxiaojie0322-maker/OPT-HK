@@ -38,10 +38,20 @@ def parse_vless(vless_url):
         address_port = rest
         params = {}
     
-    # 分离地址和端口
-    if ':' in address_port:
+    # 分离地址和端口（IPv6 字面量是 [2400:xxx::1]:443，不能简单 split(':', 1)）
+    if address_port.startswith('['):
+        end = address_port.find(']')
+        if end == -1:
+            raise ValueError(f"IPv6 地址缺少右括号: {address_port}")
+        address = address_port[1:end]
+        tail = address_port[end + 1:]
+        port = int(tail[1:]) if tail.startswith(':') else 443
+    elif address_port.count(':') == 1:
         address, port = address_port.split(':', 1)
         port = int(port)
+    elif ':' in address_port:
+        # 裸 IPv6（无方括号）——不规范，直接报错比猜安全
+        raise ValueError(f"IPv6 地址请用 [addr]:port 形式: {address_port}")
     else:
         address = address_port
         port = 443
@@ -59,8 +69,11 @@ def parse_vless(vless_url):
         "sni": params.get('sni', address),
         "fingerprint": params.get('fp', 'chrome'),
         "flow": params.get('flow', ''),
-        "pbk": params.get('pbk', '').replace('o1Ighy', 'o1lghy') if params.get('pbk', '').startswith('o1Ighy') else params.get('pbk', ''),
+        # 不要改写 pbk！REALITY 公钥是 x25519 的 base64url，差一个字符握手就必失败。
+        # （原实现有个 .replace('o1Ighy','o1lghy') 的"修复"，会把合法公钥改坏）
+        "pbk": params.get('pbk', ''),
         "sid": params.get('sid', ''),
+        "alpn": params.get('alpn', ''),
         "raw": vless_url
     }
 
@@ -130,21 +143,33 @@ def generate_xray_config(vless_url):
     
     # TLS 配置
     if node["security"] == "tls":
-        config["outbounds"][0]["streamSettings"]["tlsSettings"] = {
+        tls = {
             "serverName": node["sni"],
             "fingerprint": node["fingerprint"],
-            "allowInsecure": False
+            "allowInsecure": False,
         }
+        if node.get("alpn"):
+            tls["alpn"] = [a for a in node["alpn"].split(",") if a]
+        config["outbounds"][0]["streamSettings"]["tlsSettings"] = tls
     elif node["security"] == "reality":
         reality_settings = {
             "serverName": node["sni"],
             "fingerprint": node["fingerprint"],
-            "publicKey": node.get("pbk", "")
+            "publicKey": node.get("pbk", ""),
         }
         if node.get("sid"):
             reality_settings["shortId"] = node.get("sid")
+        if node.get("alpn"):
+            reality_settings["alpn"] = [a for a in node["alpn"].split(",") if a]
         config["outbounds"][0]["streamSettings"]["realitySettings"] = reality_settings
-    
+    elif not node["security"]:
+        # 链接没写 security：xray 会以 "vless without TLS or other encryption is prohibited"
+        # 直接拒绝启动。早报错，别等到 nohup 之后才在日志里发现。
+        raise ValueError(
+            "VLESS 链接缺少 security 参数（tls/reality/none）。"
+            "纯 VLESS 无加密已被 xray 禁止，请检查节点链接。"
+        )
+
     return config
 
 def main():

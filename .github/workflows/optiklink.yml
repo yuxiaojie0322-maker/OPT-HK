@@ -1,17 +1,24 @@
-name: OptikLink 每日自动登录+服务器保活
+name: OptikLink 自动登录 + 服务器保活
 
 on:
   schedule:
-    - cron: '0 1 */3 * *'
+    # OptikLink ToS: 每 3 天不登录 -> 免费机离线；7 天不登录 -> 删除。
+    # 所以必须"每天"跑，靠第 3 天兜底会把 3 天窗口卡到边界上。
+    # UTC 02:17 是 GitHub schedule 高峰后最不容易被丢的时段。
+    - cron: '17 2 * * *'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write          # 提交 time.txt
+
+concurrency:
+  group: optiklink-login
+  cancel-in-progress: false
 
 jobs:
   auto-login:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30     # 原 20 分钟不够：最坏路径 setup 6min + 验证 10min + 启动等待
 
     steps:
       - name: 检出代码
@@ -24,88 +31,74 @@ jobs:
 
       - name: 安装依赖
         run: |
-          pip install requests cloudscraper "requests[socks]" seleniumbase pyvirtualdisplay
+          pip install --quiet requests cloudscraper "requests[socks]" seleniumbase pyvirtualdisplay
 
-      - name: 安装浏览器依赖（Turnstile 需要真实 Chrome + 虚拟显示）
+      - name: 安装浏览器依赖
         run: |
           set -uo pipefail
           sudo apt-get update -qq
-          # 22.04 和 24.04 包名不同（24.04 加 t64 后缀），两个名字都试
           for p in xvfb libnss3 libdrm2 libxkbcommon0 libgbm1 fonts-liberation \
-                   libglib2.0-0 libglib2.0-0t64 libatk1.0-0 libatk1.0-0t64 \
-                   libatk-bridge2.0-0 libatk-bridge2.0-0t64 libcups2 libcups2t64 \
-                   libasound2 libasound2t64; do
-            sudo apt-get install -y -qq "$p" >/dev/null 2>&1 && echo "  ✅ $p" || echo "  ⚠️ $p 跳过"
+                   libglib2.0-0t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 \
+                   libasound2t64 libxfixes3 libxrandr2 libxcomposite1 libxdamage1 \
+                   libpango-1.0-0 libcairo2 libatspi2.0-0t64; do
+            sudo apt-get install -y -qq "$p" >/dev/null 2>&1 || echo "  跳过 $p"
           done
-          python -m seleniumbase install || echo "⚠️ SB 内置浏览器安装失败，运行时再试"
-          python -c "import seleniumbase; print('✅ seleniumbase', seleniumbase.__version__)"
+          # 必须先装 chromedriver/uc_driver，否则运行时才下载，中途失败很难看
+          python -m seleniumbase install chromedriver || echo "⚠️ chromedriver 预装失败，运行时再试"
 
-      - name: 下载并启动 Xray 代理
+      - name: 预检 — 必需 secret 是否就位
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          BOT_TOKEN:     ${{ secrets.BOT_TOKEN }}
+          CHAT_ID:       ${{ secrets.CHAT_ID }}
+          VLESS_NODE:    ${{ secrets.VLESS_NODE }}
+        run: |
+          set -uo pipefail
+          fail=0
+          for v in DISCORD_TOKEN BOT_TOKEN CHAT_ID VLESS_NODE; do
+            if [ -z "${!v:-}" ]; then echo "❌ secret 缺失: $v"; fail=1; fi
+          done
+          [ "$fail" = 0 ] || { echo "missing secrets — 不再空跑，直接失败"; exit 1; }
+          echo "✅ 必需 secret 齐全"
+
+      - name: 启动 Xray 代理
         env:
           VLESS_NODE: ${{ secrets.VLESS_NODE }}
         run: |
           set -euo pipefail
+          sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq jq unzip netcat-openbsd >/dev/null 2>&1
 
-          # 安装工具
-          sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq jq netcat-openbsd >/dev/null 2>&1
-
-          # 下载并安装 Xray 至系统可执行目录，避免因目录或 Trap 误删
-          curl -sL --fail -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
-          sudo unzip -q -o /tmp/xray.zip xray -d /usr/local/bin/ && sudo chmod +x /usr/local/bin/xray
+          # Xray 用 .zip 分发：必须先装 unzip（原 workflow 漏了，apt 失败被 >/dev/null 吞掉）
+          curl -sL --fail --retry 3 --retry-delay 2 -o /tmp/xray.zip \
+            https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          sudo unzip -q -o /tmp/xray.zip xray -d /usr/local/bin/
+          sudo chmod +x /usr/local/bin/xray
           rm -f /tmp/xray.zip
+          xray version | head -1
 
-          # 检查 VLESS_NODE
-          if [ -z "$VLESS_NODE" ]; then
-            echo "❌ 错误: 未设置 VLESS_NODE 环境变量"
-            exit 1
-          fi
-          echo "🔄 正在解析 VLESS 链接..."
-
-          # 生成配置到 /tmp
           python3 generate_xray_config.py > /tmp/xray_config.json
 
-          # 验证配置
-          if ! jq . /tmp/xray_config.json >/dev/null 2>&1; then
-            echo "❌ 生成的配置无效"
-            cat /tmp/xray_config.json
+          # 先用 xray 自己校验配置，比 jq 语法检查有意义得多
+          if ! xray run -test -c /tmp/xray_config.json 2>&1 | tail -3 | grep -q "Configuration OK"; then
+            echo "❌ 配置未经 xray 校验通过："
+            xray run -test -c /tmp/xray_config.json 2>&1 | tail -20
             exit 1
           fi
-          
-          NODE_ADDR=$(jq -r '.outbounds[0].settings.vnext[0].address' /tmp/xray_config.json)
-          NODE_PORT=$(jq -r '.outbounds[0].settings.vnext[0].port' /tmp/xray_config.json)
-          echo "✅ 配置生成成功: ${NODE_ADDR}:${NODE_PORT}"
+          echo "✅ xray 配置校验通过"
 
-          # 守护进程模式启动 Xray (nohup + disown 防止 shell 退出时 SIGHUP 中断)
-          nohup /usr/local/bin/xray run -c /tmp/xray_config.json > /tmp/xray.log 2>&1 &
-          disown
-
-          # 等待端口就绪
-          for i in {1..30}; do
-            if nc -z 127.0.0.1 10808 2>/dev/null; then
-              echo "✅ 代理本地端口已就绪 (耗时 ${i} 秒)"
-              break
-            fi
+          nohup xray run -c /tmp/xray_config.json > /tmp/xray.log 2>&1 &
+          for i in $(seq 1 30); do
+            nc -z 127.0.0.1 10808 2>/dev/null && { echo "✅ 10808 就绪 (${i}s)"; break; }
             sleep 1
           done
-          
-          if ! nc -z 127.0.0.1 10808 2>/dev/null; then
-            echo "❌ 端口未就绪，Xray 日志："
-            cat /tmp/xray.log
-            exit 1
-          fi
+          nc -z 127.0.0.1 10808 2>/dev/null || { echo "❌ 端口未就绪"; cat /tmp/xray.log; exit 1; }
 
-          # 测试代理连接
-          echo "🔄 测试代理出口连接..."
-          PROXY_IP=$(curl -s --max-time 15 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org || echo "")
-          if [ -n "$PROXY_IP" ]; then
-            echo "✅ 代理工作正常，真实出口 IP: $PROXY_IP"
-          else
-            echo "❌ 代理出口测试失败，请检查节点是否可用！Xray 日志："
-            tail -n 30 /tmp/xray.log
-            exit 1
-          fi
+          PROXY_IP=$(curl -s --max-time 20 --socks5-hostname 127.0.0.1:10808 https://api.ipify.org || true)
+          [ -n "$PROXY_IP" ] || { echo "❌ 代理出口不通"; tail -30 /tmp/xray.log; exit 1; }
+          echo "✅ 出口 IP: $PROXY_IP"
 
-      - name: 执行自动登录+服务器保活脚本
+      - name: 执行自动登录 + 服务器保活
         id: login
         env:
           DISCORD_TOKEN:        ${{ secrets.DISCORD_TOKEN }}
@@ -122,15 +115,24 @@ jobs:
         run: |
           xvfb-run -a --server-args="-screen 0 1920x1080x24" python -u optiklink_login.py
 
-      - name: 自动更新 DISCORD_CLIENT_ID Secret
-        if: steps.login.outputs.new_client_id != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW_CID:  ${{ steps.login.outputs.new_client_id }}
+      # 失败也要把 xray 日志带出来，否则永远不知道卡在哪
+      - name: 失败时导出 Xray 日志
+        if: failure()
         run: |
-          echo "检测到新 client_id，正在自动更新 Secret..."
-          gh secret set DISCORD_CLIENT_ID --body "$NEW_CID" --repo "$GITHUB_REPOSITORY"
-          echo "✅ Secret DISCORD_CLIENT_ID 已自动更新"
+          echo "===== /tmp/xray.log ====="
+          tail -n 60 /tmp/xray.log 2>/dev/null || echo "(无日志)"
+          echo "===== /tmp/xray_config.json (脱敏) ====="
+          python3 - <<'PY' 2>/dev/null || true
+          import json
+          c = json.load(open("/tmp/xray_config.json"))
+          ob = c["outbounds"][0]
+          vn = ob["settings"]["vnext"][0]
+          vn["users"][0]["id"] = "***"
+          rs = ob["streamSettings"].get("realitySettings", {})
+          if rs.get("publicKey"):
+              rs["publicKey"] = "***"
+          print(json.dumps(c, indent=2, ensure_ascii=False))
+          PY
 
       - name: 提交 time.txt 保持仓库活跃
         if: always()
@@ -139,53 +141,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          echo "$(date +'%Y-%m-%d %H:%M:%S')" > time.txt
+          date -u +'%Y-%m-%d %H:%M:%S UTC' > time.txt
           git add time.txt
           if git diff --cached --quiet; then
-            echo "无变化，无需提交"
+            echo "无变化"
           else
-            git commit -m "⏱️ 更新时间文件: $(date +'%Y-%m-%d %H:%M:%S')"
-            git push origin HEAD:main
+            git commit -m "⏱️ 更新: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+            # 不要在非 main 分支上硬推 main
+            git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
-
-  cleanup-old-runs:
-    runs-on: ubuntu-latest
-    needs: auto-login
-    if: always()
-    permissions:
-      actions: write
-    steps:
-      - name: 删除多余的 workflow run（保留最新 2 条）
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const KEEP = 2;
-            const workflowName = "OptikLink 每日自动登录+服务器保活";
-            const workflows = await github.rest.actions.listRepoWorkflows({
-              owner: context.repo.owner,
-              repo:  context.repo.repo,
-            });
-            const wf = workflows.data.workflows.find(w => w.name === workflowName);
-            if (!wf) {
-              console.log("未找到 workflow，跳过清理");
-              return;
-            }
-            const runs = await github.paginate(
-              github.rest.actions.listWorkflowRuns,
-              {
-                owner:       context.repo.owner,
-                repo:        context.repo.repo,
-                workflow_id: wf.id,
-                per_page:    100,
-              }
-            );
-            const toDelete = runs.slice(KEEP);
-            console.log(`共 ${runs.length} 条 run，保留 ${KEEP} 条，删除 ${toDelete.length} 条`);
-            for (const run of toDelete) {
-              await github.rest.actions.deleteWorkflowRun({
-                owner:  context.repo.owner,
-                repo:   context.repo.repo,
-                run_id: run.id,
-              });
-              console.log(`已删除 run #${run.run_number} (id=${run.id})`);
-            }
