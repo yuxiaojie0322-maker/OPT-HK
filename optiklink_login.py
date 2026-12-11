@@ -456,10 +456,15 @@ def panel_headers():
             "Content-Type": "application/json"}
 
 def panel_session():
-    """面板 API 走直连，别用带 VLESS 代理的 session。
-    OptikLink 面板是自己人，走代理既没必要也会触发 ToS 第 9 条（禁 VPN/Proxy）的观感问题。"""
+    """面板 API 必须走代理 —— control.optiklink.net 对机房 IP 直接返回
+    Cloudflare 403「you have been blocked」，GitHub runner 的直连必然失败，
+    保活会静默跳过（check_and_start_server 把异常吞进 result["error"]）。
+    实测经住宅/REALITY 节点出口可达，返回正常的 401（缺 token）而不是 403。
+    用 socks5h 让 DNS 也在代理解析，避免本地解析出 CF 的 IPv6 后绕过代理。"""
     s = _req.Session()
     s.headers.update(HEADERS_BROWSER)
+    if PROXY_URL:
+        s.proxies.update({"http": PROXY_URL, "https": PROXY_URL})
     return s
 
 def get_server_identifier(session):
@@ -489,14 +494,18 @@ def send_power_action(session, identifier, action):
 def check_and_start_server(session):
     result = {"skipped": True, "server_id": "", "status_before": "unknown", "status_after": "unknown", "action_taken": "none"}
     if not PANEL_API_KEY:
+        print("[E] 服务器保活: 未配置 PANEL_API_KEY，跳过")
         return result
     result["skipped"] = False
+    print("[E] 服务器保活: 查询状态...")
     try:
         identifier = get_server_identifier(session)
         result["server_id"] = identifier
         status = get_server_status(session, identifier)
         result["status_before"] = status
+        print(f"    服务器 {identifier} 当前状态: {status}")
         if status.lower() == "offline":
+            print("    ▶️ 检测到 offline，发送 start 指令...")
             send_power_action(session, identifier, "start")
             result["action_taken"] = "start"
             deadline = time.time() + SERVER_START_WAIT
@@ -508,10 +517,13 @@ def check_and_start_server(session):
                     break
             else:
                 result["status_after"] = get_server_status(session, identifier)
+            print(f"    启动后状态: {result['status_after']}")
         else:
             result["status_after"] = status
+            print("    ✅ 服务器在线，无需启动")
     except Exception as e:
         result["error"] = str(e)
+        print(f"    ❌ 保活失败: {e}")
     return result
 
 # ─────────────────────────────────────────────────────────────
