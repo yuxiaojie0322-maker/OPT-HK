@@ -21,34 +21,34 @@ jobs:
           python3 generate_xray_config.py > /tmp/c.json
           nohup xray run -c /tmp/c.json > /tmp/x.log 2>&1 &
           for i in $(seq 1 30); do nc -z 127.0.0.1 10808 && break; sleep 1; done
-      - name: 服务器列表 + 分配 + 启动命令
+      - name: 文件列表 + 端口探测
         env:
           K: ${{ secrets.PANEL_API_KEY }}
+          SID: ${{ secrets.PANEL_SERVER_ID }}
         run: |
           python3 - <<'PY'
           import os,json,urllib.request,urllib.error
-          K=os.environ.get("K","")
+          K=os.environ.get("K","");SID=os.environ.get("SID","")
           PX="socks5h://127.0.0.1:10808"
           H={"Authorization":f"Bearer {K}","Accept":"application/vnd.pterodactyl.v1+json","Content-Type":"application/json","User-Agent":"Mozilla/5.0 Chrome/131.0.0.0"}
           op=urllib.request.build_opener(urllib.request.ProxyHandler({"http":PX,"https":PX}))
           B="https://control.optiklink.net"
           def call(p):
               try: return json.loads(op.open(urllib.request.Request(B+p,headers=H),timeout=30).read() or b"{}")
-              except urllib.error.HTTPError as e: return {"_http":e.code,"_body":e.read().decode()[:400]}
+              except urllib.error.HTTPError as e: return {"_http":e.code,"_body":e.read().decode()[:300]}
               except Exception as e: return {"_err":type(e).__name__}
-          d=call("/api/client")
-          print("=== 账号下所有服务器 ===")
-          for s in d.get("data",[]):
-              a=s["attributes"]
-              print(f"  id={a['identifier']} name={a['name']} node={a.get('node')} suspended={a.get('is_suspended')} limits={a.get('limits')}")
-          print("\n=== 每台详情 ===")
-          for s in d.get("data",[]):
-              sid=s["attributes"]["identifier"]
-              info=call(f"/api/client/servers/{sid}").get("attributes",{})
-              print(f"\n--- {info.get('name')} ({sid}) ---")
-              print("  allocations:",json.dumps(info.get("relationships",{}).get("allocations",{}).get("data",[]),ensure_ascii=False)[:400])
-              print("  sftp:",info.get("sftp_details"))
-              r=call(f"/api/client/servers/{sid}/resources")
-              a=r.get("attributes",{});res=a.get("resources",{})
-              print("  state:",a.get("current_state"),"mem:",res.get("memory_bytes"),"disk:",res.get("disk_bytes"))
+          if not SID:
+              d=call("/api/client");s=d.get("data",[])
+              if s: SID=s[0]["attributes"]["identifier"]
+          print("=== 根目录文件列表 ===")
+          d=call(f"/api/client/servers/{SID}/files/list?directory=/")
+          if "data" in d:
+              for f in d["data"][:30]:
+                  a=f["attributes"]
+                  print(f"  {a['name']:<40} {'DIR' if a['is_file']==False else str(a['size'])+'B'}")
+          else:
+              print("  ",d)
+          print("\n=== startup / 变量 ===")
+          s=call(f"/api/client/servers/{SID}/startup")
+          print(json.dumps(s,ensure_ascii=False)[:800])
           PY
