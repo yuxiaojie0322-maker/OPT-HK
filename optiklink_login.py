@@ -598,18 +598,30 @@ def get_server_state_only(session, identifier):
     #   state / utilization.state       —— 顶层字段
     for path in (("attributes", "current_state"),
                  ("attributes", "state"),
+                 ("attributes", "status"),
                  ("attributes", "utilization", "state"),
                  ("state",),
-                 ("utilization", "state")):
+                 ("utilization", "state"),
+                 ("meta", "status")):
         cur = data
         for key in path:
             if not isinstance(cur, dict):
                 cur = None
                 break
             cur = cur.get(key)
+        # 有些版本把状态包在 dict 里：{"value": "online"} / {"state": "online"}
+        if isinstance(cur, dict):
+            for sub in ("value", "state", "status", "current_state"):
+                if isinstance(cur.get(sub), str) and cur[sub].strip():
+                    cur = cur[sub]
+                    break
         if isinstance(cur, str) and cur.strip():
             return cur.strip()
-    print(f"    [调试] 面板状态响应字段: top={list(data.keys())} attrs={list(attrs.keys())}")
+    print(f"    [调试] 面板状态响应字段: top={list(data.keys())}")
+    print(f"    [调试] attributes 状态候选: current_state={attrs.get('current_state')!r} "
+          f"state={attrs.get('state')!r} status={attrs.get('status')!r} "
+          f"utilization={attrs.get('utilization')!r}")
+    print(f"    [调试] meta={data.get('meta')!r}")
     # 最后再试列表端点：/api/client 里每台机器也带 attributes.current_state
     try:
         r2 = session.get(f"{PANEL_URL}/api/client", headers=panel_headers(), timeout=15)
