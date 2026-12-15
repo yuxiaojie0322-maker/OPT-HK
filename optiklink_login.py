@@ -44,6 +44,30 @@ PROXY_URL           = os.environ.get("PROXY_URL", "")
 # 连续 STUCK_CHECK_ROUNDS 轮 CPU/内存全 0 就判定容器卡死，改发 restart。
 STUCK_CHECK_INTERVAL = int(os.environ.get("STUCK_CHECK_INTERVAL", "15"))
 STUCK_CHECK_ROUNDS   = int(os.environ.get("STUCK_CHECK_ROUNDS", "4"))
+# 面板 resources 接口偶发 504（网关超时）时重试次数与间隔。
+# 只对 5xx 重试；4xx 是 token/配置问题，重试没意义。
+PANEL_RETRY_TIMES    = int(os.environ.get("PANEL_RETRY_TIMES", "3"))
+PANEL_RETRY_DELAY    = int(os.environ.get("PANEL_RETRY_DELAY", "5"))
+# 到期日后备文件：页面结构变了抓不到日期时，沿用上次写下的已知值。
+EXPIRY_FILE         = os.environ.get("EXPIRY_FILE", "expiry.txt")
+
+
+def load_expiry():
+    try:
+        with open(EXPIRY_FILE, "r", encoding="utf-8") as f:
+            v = f.read().strip()
+        return v if re.match(r'^\d{2}\.\d{2}\.\d{4}$', v or "") else ""
+    except Exception:
+        return ""
+
+def save_expiry(value):
+    if not value:
+        return
+    try:
+        with open(EXPIRY_FILE, "w", encoding="utf-8") as f:
+            f.write(value)
+    except Exception as e:
+        print(f"    （到期日落盘失败: {e}）")
 
 # 硬编码后备参数（从成功的登录链接中提取）
 FALLBACK_CLIENT_ID = "933437142254887052"
@@ -405,8 +429,8 @@ def check_dashboard_html(html, final_url):
     现在要求同时满足: (a) 出现真正的欢迎句 或 (b) DASHBOARD 且页面明显是后台
     （含 server/expire/username 之类的内容词），并且 (c) 不是 CF 拦截页。
     """
-    info = {"logged_in": False, "username": "N/A", "expire_date": EXPIRE_DATE_RAW,
-            "running_servers": "N/A"}
+    info = {"logged_in": False, "username": "N/A", "expire_date": EXPIRE_DATE_RAW or load_expiry(),
+            "expire_note": "", "running_servers": "N/A"}
 
     blocked = ("Attention Required", "Sorry, you have been blocked",
                "Just a moment", "Enable JavaScript and cookies")
@@ -433,22 +457,94 @@ def check_dashboard_html(html, final_url):
     if m2:
         info["running_servers"] = m2.group(1)
 
-    # 到期日：先找 "expire/expiry/expires/renew" 附近的日期，找不到再退回全页第一个。
-    # 页面日期两种写法都有：DD.MM.YYYY 和 YYYY.MM.DD，都要认，统一成 DD.MM.YYYY
-    # （build_report 用 "%d.%m.%Y" 解析）。
-    DATE_RE = (r'(\d{1,2}[./-]\d{1,2}[./-]\d{4}'      # 11.12.2026
-               r'|\d{4}[./-]\d{1,2}[./-]\d{1,2})')    # 2026.12.11
-    near = re.search(r'(?:expir\w*|renew\w*)[^0-9A-Za-z]{0,80}' + DATE_RE, html, re.I)
-    md = near or re.search(DATE_RE, html)
-    if md:
-        raw = md.group(1).replace("-", ".").replace("/", ".")
-        parts = raw.split(".")
-        if len(parts[0]) == 4:                       # YYYY.MM.DD -> DD.MM.YYYY
-            raw = f"{parts[2]}.{parts[1]}.{parts[0]}"
+    # 到期日提取。多策略 + 合理性校验，理由见 extract_expiry()。
+    raw, note = extract_expiry(html)
+    if raw:
         info["expire_date"] = raw
-        print(f"    提取到期日期: {raw}"
-              + ("（关键词邻近匹配）" if near else "（全页首个日期，可能不是到期日）"))
+        info["expire_note"] = note
+        print(f"    提取到期日期: {raw}（{note}）")
+    elif info["expire_date"]:
+        print(f"    ⚠️ 页面未识别到到期日，沿用上次已知值: {info['expire_date']}")
+    else:
+        print("    ⚠️ 页面未识别到到期日")
     return info
+
+DATE_RE = r'(\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})'  # 11.12.2026 / 2026-12-11 / 2026.12.11
+
+# 到期日关键词：面板文案可能变，"expire" 不保证还在，所以多备几个
+EXPIRE_KEYWORDS = (r'expir\w*|renew\w*|valid\s+until|until|deadline|billing'
+                   r'|subscription|free\s+server|service\s+end|end\s+of')
+
+def _norm_date(raw):
+    """统一成 DD.MM.YYYY，认得 DD.MM.YYYY / YYYY-MM-DD / YYYY.MM.DD。"""
+    raw = raw.replace("-", ".").replace("/", ".")
+    parts = raw.split(".")
+    if len(parts[0]) == 4:                       # YYYY.MM.DD -> DD.MM.YYYY
+        return f"{int(parts[2]):02d}.{int(parts[1]):02d}.{parts[0]}"
+    return f"{int(parts[0]):02d}.{int(parts[1]):02d}.{parts[2]}"
+
+def _parse_date(raw):
+    try:
+        return datetime.strptime(_norm_date(raw), "%d.%m.%Y")
+    except Exception:
+        return None
+
+def extract_expiry(html, today=None):
+    """从 Dashboard HTML 提取到期日，返回 (DD.MM.YYYY 或 '', 说明)。
+
+    历史教训：早先版本只做「关键词邻近匹配 + 抓不到就拿全页第一个日期」。
+    12-11 起面板页面里先出现的日期变成了「今天」，于是报告一路显示
+    「到期日 = 当天 / 剩余 -1 天」，纯假数据。这里改成多策略 + 合理性校验：
+
+      1) 关键词邻近（关键词前后都找，窗口放宽到 300 字符）
+      2) 全部候选日期里最晚的那个未来日期
+      3) 都不中就沿用上次写进 expiry.txt 的已知值
+
+    抓到的日期如果正好等于当天，判定为「页面当天日期」而非到期日。
+    """
+    today = today or datetime.now(timezone.utc).date()
+    candidates = []                              # (pos, raw)
+    for m in re.finditer(DATE_RE, html):
+        candidates.append((m.start(), m.group(1)))
+    if not candidates:
+        return "", "无候选日期"
+
+    def future_days(raw):
+        d = _parse_date(raw)
+        if not d:
+            return None
+        return (d.date() - today).days
+
+    # 1) 关键词邻近（前后两个方向）
+    best = None
+    for pos, raw in candidates:
+        window = html[max(0, pos - 300):pos + 300]
+        if re.search(EXPIRE_KEYWORDS, window, re.I):
+            fd = future_days(raw)
+            if fd is None or fd < 0:
+                continue          # 解析不了或已是过去日期 —— 不是到期日
+            if best is None or fd > best[0]:
+                best = (fd, raw, "关键词邻近匹配")
+    if best:
+        fd = best[0]
+        if fd == 0:
+            alt = [c for c in candidates if (future_days(c[1]) or -1) > 0]
+            if alt:
+                alt.sort(key=lambda c: future_days(c[1]) or 0)
+                raw = alt[-1][1]
+                return _norm_date(raw), f"关键词邻近但等于当天，回退到最晚未来日期 {raw}"
+            return "", "关键词邻近命中的日期等于当天，判为无效"
+        return _norm_date(best[1]), best[2]
+
+    # 2) 未来日期里最晚的一个
+    fut = [(future_days(raw), raw) for _, raw in candidates]
+    fut = [(fd, raw) for fd, raw in fut if fd is not None and fd > 0]
+    if fut:
+        fut.sort()
+        return _norm_date(fut[-1][1]), f"全页最晚未来日期 {fut[-1][1]}"
+
+    return "", "页面无有效未来日期"
+
 
 # ─────────────────────────────────────────────────────────────
 # 服务器保活（Pterodactyl）
@@ -484,16 +580,31 @@ def get_server_identifier(session):
 
 def get_server_resources(session, identifier):
     """返回 (state, memory_bytes, cpu_absolute)。
-    Pterodactyl 的 resources 接口同时给出状态和实时资源。"""
-    r = session.get(f"{PANEL_URL}/api/client/servers/{identifier}/resources",
-                    headers=panel_headers(), timeout=15)
-    if r.status_code != 200:
-        raise RuntimeError(f"状态查询失败 HTTP {r.status_code}")
-    a = r.json()["attributes"]
-    res = a.get("resources") or {}
-    return (a.get("current_state", "unknown"),
-            res.get("memory_bytes", 0) or 0,
-            res.get("cpu_absolute", 0) or 0)
+    Pterodactyl 的 resources 接口同时给出状态和实时资源。
+    面板偶发 504（网关超时）时重试 —— 单次 504 不该直接判保活失败。"""
+    last = None
+    for attempt in range(1, PANEL_RETRY_TIMES + 1):
+        try:
+            r = session.get(f"{PANEL_URL}/api/client/servers/{identifier}/resources",
+                            headers=panel_headers(), timeout=15)
+        except Exception as e:
+            last = f"请求异常 {e}"
+            print(f"      状态查询第 {attempt}/{PANEL_RETRY_TIMES} 次异常: {e}")
+            time.sleep(PANEL_RETRY_DELAY)
+            continue
+        if r.status_code == 200:
+            a = r.json()["attributes"]
+            res = a.get("resources") or {}
+            return (a.get("current_state", "unknown"),
+                    res.get("memory_bytes", 0) or 0,
+                    res.get("cpu_absolute", 0) or 0)
+        last = f"状态查询失败 HTTP {r.status_code}"
+        if r.status_code >= 500:                     # 5xx 才重试，4xx 是配置问题
+            print(f"      状态查询第 {attempt}/{PANEL_RETRY_TIMES} 次: HTTP {r.status_code}，{PANEL_RETRY_DELAY}s 后重试")
+            time.sleep(PANEL_RETRY_DELAY)
+        else:
+            break
+    raise RuntimeError(last or "状态查询失败")
 
 def send_power_action(session, identifier, action):
     r = session.post(f"{PANEL_URL}/api/client/servers/{identifier}/power",
@@ -569,8 +680,10 @@ def build_report(info, server_result):
     status = "✅ 登录成功" if info["logged_in"] else "❌ 登录失败"
     days_left = "N/A"
     try:
+        # 用「日期差」而不是「时间戳差」：原来用 midnight 的到期时间减当前时间，
+        # 在到期当天算出 -1 天，看着像已过期。
         expire = datetime.strptime(info["expire_date"], "%d.%m.%Y").replace(tzinfo=timezone.utc)
-        days_left = str((expire - now).days)
+        days_left = str((expire.date() - now.date()).days)
     except:
         pass
 
@@ -578,7 +691,7 @@ def build_report(info, server_result):
         f"## OptikLink 自动登录报告",
         f"**状态**: {status}",
         f"**用户名**: {info['username']}",
-        f"**服务到期**: {info['expire_date']}",
+        f"**服务到期**: {info['expire_date']}" + (f"（{info['expire_note']}）" if info.get("expire_note") else ""),
         f"**剩余天数**: {days_left} 天",
         f"**执行时间**: {now.strftime('%Y-%m-%d %H:%M:%S')} UTC",
     ]
@@ -603,7 +716,8 @@ def main():
 
     print("\n========== 开始执行 ==========")
     session = create_session()
-    info = {"logged_in": False, "username": "N/A", "expire_date": EXPIRE_DATE_RAW, "running_servers": "N/A"}
+    info = {"logged_in": False, "username": "N/A", "expire_date": EXPIRE_DATE_RAW or load_expiry(),
+            "expire_note": "", "running_servers": "N/A"}
     server_result = {"skipped": True}
 
     try:
@@ -612,6 +726,8 @@ def main():
         html, final_url = browser_login(callback_url)
         print(f"[D] Dashboard... 最终URL: {mask_url(final_url)}")
         info = check_dashboard_html(html, final_url)
+        if info.get("expire_date"):
+            save_expiry(info["expire_date"])
         # 面板保活用直连 session（见 panel_session 注释）
         server_result = check_and_start_server(panel_session())
 

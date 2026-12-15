@@ -143,6 +143,8 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           date -u +'%Y-%m-%d %H:%M:%S UTC' > time.txt
           git add time.txt
+          # expiry.txt 存着上次成功抓到的到期日，页面改版抓不到日期时用它兜底
+          if [ -f expiry.txt ]; then git add expiry.txt; fi
           if git diff --cached --quiet; then
             echo "无变化"
           else
