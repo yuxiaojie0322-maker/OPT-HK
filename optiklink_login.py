@@ -784,6 +784,15 @@ def check_and_start_server(session):
             send_power_action(session, identifier, "restart")
             result["action_taken"] = "restart"
             result["restart_reason"] = "容器假运行（running 但资源全 0）"
+        elif state.lower() == "stopping":
+            # 容器停在「停止中」：这不是在线状态。Pterodactyl 的 stopping
+            # 表示 docker 正在停这个容器且没停完（多半是上一次 kill 卡住，
+            # 或者重启后卡在收尾）。此时发 start 会被面板拒（状态非法），
+            # 直接 restart 让面板把容器重新拉起来。
+            print("    ⚠️ 状态 stopping —— 容器停在停止中，发送 restart...")
+            send_power_action(session, identifier, "restart")
+            result["action_taken"] = "restart"
+            result["restart_reason"] = "容器停在 stopping（停止中未完成）"
         elif state.lower() in ("unknown", "unavailable", "none"):
             # 面板库也拿不到状态：Wings 失联时 Pterodactyl 就会记成 unknown，
             # 这台机器实际上等于掉了。直接 restart 把它拉起来。
@@ -858,7 +867,9 @@ def build_report(info, server_result):
             if server_result['action_taken'] == 'start':
                 lines.append("**操作**: ▶️ 已自动启动")
             elif server_result['action_taken'] == 'restart':
-                reason = "节点失联" if server_result.get("status_before", "").lower() == "unknown" else "容器卡死"
+                reason = server_result.get("restart_reason")
+                if not reason:
+                    reason = "节点失联" if server_result.get("status_before", "").lower() == "unknown" else "容器卡死"
                 lines.append(f"**操作**: ♻️ 已自动重启（{reason}）")
             if server_result.get("state_source") == "panel_db":
                 lines.append("**状态来源**: 面板数据库（节点资源接口 5xx，降级查询）")

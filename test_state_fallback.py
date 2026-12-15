@@ -116,8 +116,6 @@ class TestFallback(unittest.TestCase):
         self.assertIn("面板数据库", report)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
 
 
 class ZeroResourceSession(FakeSession):
@@ -162,3 +160,58 @@ class TestFakeRunning(unittest.TestCase):
         self.assertEqual(res["state_source"], "panel_db")
         self.assertEqual(res["action_taken"], "none")
         self.assertEqual(s.power_calls, [])
+
+
+class StoppingSession(FakeSession):
+    """容器停在 stopping（停止中未完成）。"""
+
+    def __init__(self, panel_state="stopping", resources_status=504):
+        super().__init__(panel_state, resources_status)
+
+    def get(self, url, headers=None, timeout=None):
+        if url.endswith("/resources") and self.resources_status == 200:
+            return FakeResp(200, {"attributes": {"current_state": self.panel_state,
+                                                 "resources": {"memory_bytes": 0,
+                                                               "cpu_absolute": 0.0}}})
+        return super().get(url, headers=headers, timeout=timeout)
+
+
+class TestStopping(unittest.TestCase):
+    """stopping 不是在线状态，必须被拉起来，不能报「在线，无需启动」。"""
+
+    def _run(self, panel_state="stopping", resources_status=504):
+        m.PANEL_API_KEY = "fake"
+        m.PANEL_SERVER_ID = "srv1"
+        m.SERVER_START_WAIT = 1
+        m.STUCK_CHECK_ROUNDS = 1
+        m.STUCK_CHECK_INTERVAL = 0
+        m.PANEL_RETRY_TIMES = 2
+        m.PANEL_RETRY_DELAY = 0
+        s = StoppingSession(panel_state, resources_status)
+        return m.check_and_start_server(s), s
+
+    def test_stopping_triggers_restart(self):
+        res, s = self._run()
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["status_before"], "stopping")
+        self.assertEqual(res["action_taken"], "restart")
+        self.assertIn("restart", s.power_calls)
+
+    def test_stopping_via_resources_triggers_restart(self):
+        res, s = self._run("stopping", resources_status=200)
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["state_source"], "resources")
+        self.assertEqual(res["action_taken"], "restart")
+        self.assertIn("restart", s.power_calls)
+
+    def test_stopping_report_shows_reason(self):
+        res, _ = self._run()
+        report = m.build_report({"logged_in": True, "username": "u",
+                                 "expire_date": "23.12.2026", "expire_note": "",
+                                 "running_servers": "1"}, res)
+        self.assertIn("已自动重启", report)
+        self.assertIn("stopping", report)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
