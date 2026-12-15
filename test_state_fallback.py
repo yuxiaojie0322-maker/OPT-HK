@@ -101,6 +101,12 @@ class TestFallback(unittest.TestCase):
         self.assertEqual(res["state_source"], "resources")
         self.assertEqual(res["action_taken"], "none")
 
+    def test_unknown_state_triggers_restart(self):
+        res, s = run_check("unknown")
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["action_taken"], "restart")
+        self.assertIn("restart", s.power_calls)
+
     def test_report_marks_panel_db_source(self):
         res, _ = run_check("running")
         report = m.build_report({"logged_in": True, "username": "u",

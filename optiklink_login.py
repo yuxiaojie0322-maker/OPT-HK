@@ -589,8 +589,40 @@ def get_server_state_only(session, identifier):
                     headers=panel_headers(), timeout=15)
     if r.status_code != 200:
         raise RuntimeError(f"面板状态查询失败 HTTP {r.status_code}")
-    attrs = r.json().get("attributes") or {}
-    return attrs.get("current_state", "unknown")
+    data = r.json() or {}
+    attrs = data.get("attributes") or {}
+    # 不同 Pterodactyl 版本把状态放在不同位置，逐个试：
+    #   attributes.current_state        —— 面板库记录的 current_state
+    #   attributes.state
+    #   attributes.utilization.state    —— 客户端资源里的嵌套字段
+    #   state / utilization.state       —— 顶层字段
+    for path in (("attributes", "current_state"),
+                 ("attributes", "state"),
+                 ("attributes", "utilization", "state"),
+                 ("state",),
+                 ("utilization", "state")):
+        cur = data
+        for key in path:
+            if not isinstance(cur, dict):
+                cur = None
+                break
+            cur = cur.get(key)
+        if isinstance(cur, str) and cur.strip():
+            return cur.strip()
+    print(f"    [调试] 面板状态响应字段: top={list(data.keys())} attrs={list(attrs.keys())}")
+    # 最后再试列表端点：/api/client 里每台机器也带 attributes.current_state
+    try:
+        r2 = session.get(f"{PANEL_URL}/api/client", headers=panel_headers(), timeout=15)
+        if r2.status_code == 200:
+            for srv in (r2.json().get("data") or []):
+                a = srv.get("attributes") or {}
+                st = a.get("current_state") or a.get("state") or a.get("status")
+                if st:
+                    print(f"    [调试] 列表端点给出状态: {st}")
+                    return st
+    except Exception:
+        pass
+    return "unknown"
 
 
 def get_server_resources(session, identifier):
@@ -684,6 +716,12 @@ def check_and_start_server(session):
                 else:
                     print("    ✅ 正在启动中，资源已动，等待完成")
                     result["status_after"] = "starting"
+        elif state.lower() in ("unknown", "unavailable", "none"):
+            # 面板库也拿不到状态：Wings 失联时 Pterodactyl 就会记成 unknown，
+            # 这台机器实际上等于掉了。直接 restart 把它拉起来。
+            print("    ⚠️ 状态 unknown —— 判定节点失联，发送 restart...")
+            send_power_action(session, identifier, "restart")
+            result["action_taken"] = "restart"
         else:
             result["status_after"] = state
             if result.get("state_source") == "panel_db":
@@ -752,7 +790,8 @@ def build_report(info, server_result):
             if server_result['action_taken'] == 'start':
                 lines.append("**操作**: ▶️ 已自动启动")
             elif server_result['action_taken'] == 'restart':
-                lines.append("**操作**: ♻️ 容器卡死，已自动重启")
+                reason = "节点失联" if server_result.get("status_before", "").lower() == "unknown" else "容器卡死"
+                lines.append(f"**操作**: ♻️ 已自动重启（{reason}）")
             if server_result.get("state_source") == "panel_db":
                 lines.append("**状态来源**: 面板数据库（节点资源接口 5xx，降级查询）")
     return "\n".join(lines)
