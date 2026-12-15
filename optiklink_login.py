@@ -457,6 +457,16 @@ def check_dashboard_html(html, final_url):
     if m2:
         info["running_servers"] = m2.group(1)
 
+    # 诊断：Dashboard 里有没有自助 reinstall / renew 按钮（有就能绕开坏掉的节点）
+    hits = [kw for kw in ("reinstall", "renew", "reboot", "reset", "expire", "suspend")
+            if kw in html.lower()]
+    print(f"    [诊断] Dashboard 关键词命中: {hits}")
+    if hits:
+        low = html.lower()
+        for kw in hits:
+            i = low.find(kw)
+            print(f"    [诊断] ...{re.sub(r'<[^>]+>', ' ', html[max(0,i-160):i+160])[:240]}...")
+
     # 到期日提取。多策略 + 合理性校验，理由见 extract_expiry()。
     raw, note = extract_expiry(html)
     if raw:
@@ -643,14 +653,21 @@ def get_server_state_only(session, identifier):
     try:
         r2 = session.get(f"{PANEL_URL}/api/client", headers=panel_headers(), timeout=15)
         if r2.status_code == 200:
-            for srv in (r2.json().get("data") or []):
+            servers = (r2.json().get("data") or [])
+            print(f"    [诊断] 面板账号下共 {len(servers)} 台服务器")
+            for srv in servers:
                 a = srv.get("attributes") or {}
                 st = a.get("current_state") or a.get("state") or a.get("status")
+                print(f"    [诊断] 服务器 {a.get('name')!r} id={a.get('identifier')!r} "
+                      f"node={a.get('node')!r} state={st!r} suspended={a.get('is_suspended')!r} "
+                      f"installing={a.get('is_installing')!r}")
                 if st:
                     print(f"    [调试] 列表端点给出状态: {st}")
                     return st
-    except Exception:
-        pass
+        else:
+            print(f"    [诊断] 列表端点 HTTP {r2.status_code}")
+    except Exception as e:
+        print(f"    [诊断] 列表端点异常 {e}")
     return "unknown"
 
 
