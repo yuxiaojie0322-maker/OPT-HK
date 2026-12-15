@@ -149,6 +149,9 @@ jobs:
             echo "无变化"
           else
             git commit -m "⏱️ 更新: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
-            # 不要在非 main 分支上硬推 main
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            # 并发 run（cron + 手动 dispatch）会同时改 time.txt，
+            # 直接 push 会被远端抢先提交顶掉 → job 判失败，但签到其实成功了。
+            # 这里先 rebase 远端，再推；推不上去也不该让整个 job 失败。
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "⚠️ time.txt 推送失败（签到结果不受影响）"
           fi
