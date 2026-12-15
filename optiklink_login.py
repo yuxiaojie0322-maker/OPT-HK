@@ -578,6 +578,21 @@ def get_server_identifier(session):
         raise RuntimeError("无服务器")
     return servers[0]["attributes"]["identifier"]
 
+def get_server_state_only(session, identifier):
+    """只读面板数据库里的服务器状态（降级通道）。
+
+    /resources 端点要现场问节点上的 Wings 代理，Wings 卡死或不可达时面板网关
+    直接返回 504（12-15 OPT-EU 连续 3 次 504 就是这个）。
+    /servers/{id} 只读面板库记录的 current_state，不依赖节点在线，能兜住状态查询。
+    """
+    r = session.get(f"{PANEL_URL}/api/client/servers/{identifier}",
+                    headers=panel_headers(), timeout=15)
+    if r.status_code != 200:
+        raise RuntimeError(f"面板状态查询失败 HTTP {r.status_code}")
+    attrs = r.json().get("attributes") or {}
+    return attrs.get("current_state", "unknown")
+
+
 def get_server_resources(session, identifier):
     """返回 (state, memory_bytes, cpu_absolute)。
     Pterodactyl 的 resources 接口同时给出状态和实时资源。
@@ -613,7 +628,8 @@ def send_power_action(session, identifier, action):
         raise RuntimeError(f"电源指令失败 HTTP {r.status_code}")
 
 def check_and_start_server(session):
-    result = {"skipped": True, "server_id": "", "status_before": "unknown", "status_after": "unknown", "action_taken": "none"}
+    result = {"skipped": True, "server_id": "", "status_before": "unknown", "status_after": "unknown",
+              "action_taken": "none", "state_source": ""}
     if not PANEL_API_KEY:
         print("[E] 服务器保活: 未配置 PANEL_API_KEY，跳过")
         return result
@@ -622,9 +638,19 @@ def check_and_start_server(session):
     try:
         identifier = get_server_identifier(session)
         result["server_id"] = identifier
-        state, mem, cpu = get_server_resources(session, identifier)
+        try:
+            state, mem, cpu = get_server_resources(session, identifier)
+            result["state_source"] = "resources"
+            print(f"    服务器 {identifier} 当前状态: {state} (mem={mem/1024**2:.0f}MB cpu={cpu:.1f}%)")
+        except Exception as e:
+            # 节点资源接口 5xx：改用面板库状态兜底，别让整次保活直接判死。
+            print(f"    ⚠️ {e} —— 改查面板数据库状态")
+            state = get_server_state_only(session, identifier)
+            mem, cpu = 0, 0
+            result["state_source"] = "panel_db"
+            print(f"    服务器 {identifier} 面板状态: {state}")
+
         result["status_before"] = state
-        print(f"    服务器 {identifier} 当前状态: {state} (mem={mem/1024**2:.0f}MB cpu={cpu:.1f}%)")
 
         if state.lower() == "offline":
             print("    ▶️ 检测到 offline，发送 start 指令...")
@@ -635,37 +661,58 @@ def check_and_start_server(session):
             # 常见成因是上一轮内存打满被 OOM，Pterodactyl 停在 starting 不动，
             # 里面的 agent（如哪吒）自然起不来。只发 start 对已卡住的容器无效，
             # 必须 restart 才能重新拉起。
-            stuck = True
-            for i in range(STUCK_CHECK_ROUNDS):
-                time.sleep(STUCK_CHECK_INTERVAL)
-                s2, m2, c2 = get_server_resources(session, identifier)
-                print(f"      探活 {i+1}/{STUCK_CHECK_ROUNDS}: state={s2} mem={m2/1024**2:.0f}MB cpu={c2:.1f}%")
-                if s2.lower() == "running" or m2 > 0 or c2 > 0:
-                    stuck = False
-                    break
-                if s2.lower() == "offline":
-                    break
-            if stuck:
-                print("    ⚠️ starting 但资源全 0 —— 判定容器卡死，发送 restart...")
+            if result.get("state_source") == "panel_db":
+                # 节点资源接口不可达，连探活都做不了，直接判卡死重启。
+                print("    ⚠️ starting 且节点资源接口不可达 —— 直接发送 restart...")
                 send_power_action(session, identifier, "restart")
                 result["action_taken"] = "restart"
             else:
-                print("    ✅ 正在启动中，资源已动，等待完成")
-                result["status_after"] = "starting"
+                stuck = True
+                for i in range(STUCK_CHECK_ROUNDS):
+                    time.sleep(STUCK_CHECK_INTERVAL)
+                    s2, m2, c2 = get_server_resources(session, identifier)
+                    print(f"      探活 {i+1}/{STUCK_CHECK_ROUNDS}: state={s2} mem={m2/1024**2:.0f}MB cpu={c2:.1f}%")
+                    if s2.lower() == "running" or m2 > 0 or c2 > 0:
+                        stuck = False
+                        break
+                    if s2.lower() == "offline":
+                        break
+                if stuck:
+                    print("    ⚠️ starting 但资源全 0 —— 判定容器卡死，发送 restart...")
+                    send_power_action(session, identifier, "restart")
+                    result["action_taken"] = "restart"
+                else:
+                    print("    ✅ 正在启动中，资源已动，等待完成")
+                    result["status_after"] = "starting"
         else:
             result["status_after"] = state
-            print("    ✅ 服务器在线，无需启动")
+            if result.get("state_source") == "panel_db":
+                print(f"    ✅ 面板显示 {state}（节点资源接口异常，状态以面板为准）")
+            else:
+                print("    ✅ 服务器在线，无需启动")
 
         if result["action_taken"] in ("start", "restart"):
             deadline = time.time() + SERVER_START_WAIT
+            new_state = ""
             while time.time() < deadline:
                 time.sleep(5)
-                new_state, _, _ = get_server_resources(session, identifier)
-                if new_state.lower() in ("starting", "running"):
-                    result["status_after"] = new_state
+                try:
+                    new_state, _, _ = get_server_resources(session, identifier)
+                except Exception as e:
+                    # 节点资源接口还是不通时，退回面板库状态，别把整次保活打掉
+                    print(f"      轮询状态异常: {e}")
+                    try:
+                        new_state = get_server_state_only(session, identifier)
+                    except Exception:
+                        new_state = ""
+                if new_state and new_state.lower() in ("starting", "running"):
                     break
-            else:
-                result["status_after"] = get_server_resources(session, identifier)[0]
+            if not new_state:
+                try:
+                    new_state = get_server_state_only(session, identifier)
+                except Exception:
+                    new_state = "unknown"
+            result["status_after"] = new_state
             print(f"    操作后状态: {result['status_after']}")
     except Exception as e:
         result["error"] = str(e)
@@ -704,6 +751,10 @@ def build_report(info, server_result):
             lines.append(f"**启动后状态**: {server_result['status_after']}")
             if server_result['action_taken'] == 'start':
                 lines.append("**操作**: ▶️ 已自动启动")
+            elif server_result['action_taken'] == 'restart':
+                lines.append("**操作**: ♻️ 容器卡死，已自动重启")
+            if server_result.get("state_source") == "panel_db":
+                lines.append("**状态来源**: 面板数据库（节点资源接口 5xx，降级查询）")
     return "\n".join(lines)
 
 # ─────────────────────────────────────────────────────────────

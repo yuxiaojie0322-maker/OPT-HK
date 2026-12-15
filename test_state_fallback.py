@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""optiklink_login 保活降级通道单测。
+
+覆盖：
+  1) /resources 返回 504 时，降级到面板库状态（panel_db），不判保活失败。
+  2) 面板库显示 starting 且资源接口不可达 —— 直接发 restart。
+  3) 面板库显示 running —— 如实报告「状态以面板为准」，动作 none。
+  4) 面板库显示 offline —— 走 start 分支。
+
+这些用例会 import optiklink_login，需要 requests / cloudscraper 可用；
+缺包时跳过而不是报错退出（CI 上会装依赖）。
+"""
+import importlib
+import os
+import sys
+import types
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    import optiklink_login as m
+except Exception as e:                                    # pragma: no cover
+    print(f"[跳过] 无法导入 optiklink_login: {e}")
+    sys.exit(0)
+
+
+class FakeResp:
+    def __init__(self, status_code, payload=None):
+        self.status_code = status_code
+        self._payload = payload or {}
+
+    def json(self):
+        return self._payload
+
+
+class FakeSession:
+    """按 URL 决定返回。resources 永远 504（模拟节点 Wings 不可达）。"""
+
+    def __init__(self, panel_state="running", resources_status=504):
+        self.panel_state = panel_state
+        self.resources_status = resources_status
+        self.power_calls = []
+
+    def get(self, url, headers=None, timeout=None):
+        if url.endswith("/resources"):
+            if self.resources_status == 200:
+                return FakeResp(200, {"attributes": {"current_state": "running",
+                                                     "resources": {"memory_bytes": 70 * 1024 ** 2,
+                                                                   "cpu_absolute": 1.0}}})
+            return FakeResp(self.resources_status)
+        if "/api/client/servers/" in url:
+            return FakeResp(200, {"attributes": {"current_state": self.panel_state}})
+        raise AssertionError(f"unexpected url {url}")
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.power_calls.append(json.get("signal"))
+        return FakeResp(204)
+
+
+def run_check(panel_state, resources_status=504):
+    m.PANEL_API_KEY = "fake"
+    m.PANEL_SERVER_ID = "srv1"
+    m.SERVER_START_WAIT = 1
+    m.STUCK_CHECK_ROUNDS = 1
+    m.STUCK_CHECK_INTERVAL = 0
+    m.PANEL_RETRY_TIMES = 2
+    m.PANEL_RETRY_DELAY = 0
+    s = FakeSession(panel_state, resources_status)
+    res = m.check_and_start_server(s)
+    return res, s
+
+
+class TestFallback(unittest.TestCase):
+
+    def test_running_falls_back_to_panel_db(self):
+        res, s = run_check("running")
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["state_source"], "panel_db")
+        self.assertEqual(res["status_before"], "running")
+        self.assertEqual(res["action_taken"], "none")
+        self.assertEqual(s.power_calls, [])
+
+    def test_starting_with_dead_resources_triggers_restart(self):
+        res, s = run_check("starting")
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["state_source"], "panel_db")
+        self.assertEqual(res["action_taken"], "restart")
+        self.assertIn("restart", s.power_calls)
+
+    def test_offline_triggers_start(self):
+        res, s = run_check("offline")
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["action_taken"], "start")
+        self.assertIn("start", s.power_calls)
+
+    def test_healthy_resources_uses_resources_source(self):
+        res, s = run_check("running", resources_status=200)
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["state_source"], "resources")
+        self.assertEqual(res["action_taken"], "none")
+
+    def test_report_marks_panel_db_source(self):
+        res, _ = run_check("running")
+        report = m.build_report({"logged_in": True, "username": "u",
+                                 "expire_date": "23.12.2026", "expire_note": "关键词邻近匹配",
+                                 "running_servers": "1"}, res)
+        self.assertIn("状态来源", report)
+        self.assertIn("面板数据库", report)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
