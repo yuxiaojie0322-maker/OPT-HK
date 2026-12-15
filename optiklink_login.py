@@ -711,10 +711,32 @@ def get_server_resources(session, identifier):
     raise RuntimeError(last or "状态查询失败")
 
 def send_power_action(session, identifier, action):
-    r = session.post(f"{PANEL_URL}/api/client/servers/{identifier}/power",
-                     headers=panel_headers(), json={"signal": action}, timeout=15)
-    if r.status_code not in (200,204):
-        raise RuntimeError(f"电源指令失败 HTTP {r.status_code}")
+    """发电源指令。
+
+    节点 Wings 失联时面板对 /power 会返回 504/5xx（指令发不到节点）。
+    这里对 5xx 和网络异常重试 PANEL_RETRY_TIMES 次再判失败：
+    瞬时抖动不该直接判保活死，但全失败说明节点确实不可达。
+    4xx（指令非法/无权限）不重试，那是配置问题，重试也没用。
+    """
+    last = ""
+    for attempt in range(1, PANEL_RETRY_TIMES + 1):
+        try:
+            r = session.post(f"{PANEL_URL}/api/client/servers/{identifier}/power",
+                             headers=panel_headers(), json={"signal": action}, timeout=15)
+        except Exception as e:
+            last = f"电源指令请求异常 {e}"
+            print(f"      电源指令第 {attempt}/{PANEL_RETRY_TIMES} 次: {last}，{PANEL_RETRY_DELAY}s 后重试")
+            time.sleep(PANEL_RETRY_DELAY)
+            continue
+        if r.status_code in (200, 204):
+            return
+        last = f"电源指令失败 HTTP {r.status_code}"
+        if r.status_code >= 500:
+            print(f"      电源指令第 {attempt}/{PANEL_RETRY_TIMES} 次: {last}，{PANEL_RETRY_DELAY}s 后重试")
+            time.sleep(PANEL_RETRY_DELAY)
+            continue
+        break
+    raise RuntimeError(last or "电源指令失败")
 
 def check_and_start_server(session):
     result = {"skipped": True, "server_id": "", "status_before": "unknown", "status_after": "unknown",
@@ -797,6 +819,7 @@ def check_and_start_server(session):
             # 面板库也拿不到状态：Wings 失联时 Pterodactyl 就会记成 unknown，
             # 这台机器实际上等于掉了。直接 restart 把它拉起来。
             print("    ⚠️ 状态 unknown —— 判定节点失联，发送 restart...")
+            result["restart_reason"] = "节点侧失联（Wings 无响应）"
             send_power_action(session, identifier, "restart")
             result["action_taken"] = "restart"
         else:
@@ -831,6 +854,14 @@ def check_and_start_server(session):
             print(f"    操作后状态: {result['status_after']}")
     except Exception as e:
         result["error"] = str(e)
+        # 判定责任方：节点侧失联（面板/Wings 不响应）还是脚本自身判定失败。
+        # 5xx / unknown 状态都指向平台侧，不是脚本逻辑问题。
+        msg = str(e)
+        if re.search(r"HTTP 4\d\d", msg):
+            # 4xx：指令非法/无权限，是配置问题，重试无用 → 脚本侧
+            result["node_unreachable"] = False
+        elif re.search(r"HTTP 5\d\d", msg) or result.get("status_before", "").lower() in ("unknown", "unavailable", "none"):
+            result["node_unreachable"] = True
         print(f"    ❌ 保活失败: {e}")
     return result
 
@@ -857,9 +888,15 @@ def build_report(info, server_result):
         f"**剩余天数**: {days_left} 天",
         f"**执行时间**: {now.strftime('%Y-%m-%d %H:%M:%S')} UTC",
     ]
+    if info.get("logged_in"):
+        lines.append("**续期**: ✅ 已完成（登录 dashboard 即续期，每 7 天登录一次）")
     if not server_result.get("skipped"):
         if "error" in server_result:
             lines.append(f"**服务器保活**: ❌ {server_result['error'][:100]}")
+            if server_result.get("node_unreachable"):
+                lines.append("**判定归因**: ⚠️ 节点侧失联（面板/Wings 无响应），非脚本故障")
+            else:
+                lines.append("**判定归因**: 脚本侧判定失败")
         else:
             lines.append(f"**服务器ID**: {server_result['server_id']}")
             lines.append(f"**启动前状态**: {server_result['status_before']}")

@@ -213,5 +213,88 @@ class TestStopping(unittest.TestCase):
         self.assertIn("stopping", report)
 
 
+class FlakyPowerSession(FakeSession):
+    """电源指令前 N 次返回 504，之后成功 —— 模拟瞬时抖动。"""
+
+    def __init__(self, panel_state="unknown", resources_status=504, fail_times=1, fail_status=504):
+        super().__init__(panel_state, resources_status)
+        self.fail_times = fail_times
+        self.fail_status = fail_status
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.power_calls.append(json.get("signal"))
+        if len(self.power_calls) <= self.fail_times:
+            return FakeResp(self.fail_status)
+        return FakeResp(204)
+
+
+class TestPowerRetry(unittest.TestCase):
+    """5xx 电源指令要重试；4xx 不重试。"""
+
+    def _setup(self):
+        m.PANEL_API_KEY = "fake"
+        m.PANEL_SERVER_ID = "srv1"
+        m.SERVER_START_WAIT = 1
+        m.STUCK_CHECK_ROUNDS = 1
+        m.STUCK_CHECK_INTERVAL = 0
+        m.PANEL_RETRY_TIMES = 3
+        m.PANEL_RETRY_DELAY = 0
+
+    def test_504_is_retried_and_succeeds(self):
+        self._setup()
+        s = FlakyPowerSession(fail_times=1)
+        res = m.check_and_start_server(s)
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["action_taken"], "restart")
+        self.assertEqual(len(s.power_calls), 2)
+
+    def test_persistent_504_reports_node_unreachable(self):
+        self._setup()
+        s = FlakyPowerSession(fail_times=99)
+        res = m.check_and_start_server(s)
+        self.assertIn("error", res)
+        self.assertTrue(res.get("node_unreachable"), res)
+        self.assertEqual(len(s.power_calls), 3)
+
+    def test_4xx_is_not_retried(self):
+        self._setup()
+        s = FlakyPowerSession(fail_times=99, fail_status=422)
+        res = m.check_and_start_server(s)
+        self.assertIn("error", res)
+        self.assertFalse(res.get("node_unreachable"), res)
+        self.assertEqual(len(s.power_calls), 1)
+
+
+class TestReportWording(unittest.TestCase):
+    """报告要区分节点侧失联与脚本侧判定失败，并写明续期已完成。"""
+
+    def test_node_unreachable_attribution(self):
+        report = m.build_report({"logged_in": True, "username": "u",
+                                 "expire_date": "23.12.2026", "expire_note": "",
+                                 "running_servers": "1"},
+                                {"skipped": False, "server_id": "srv1",
+                                 "status_before": "unknown", "status_after": "unknown",
+                                 "action_taken": "none", "state_source": "panel_db",
+                                 "error": "电源指令失败 HTTP 504", "node_unreachable": True})
+        self.assertIn("节点侧失联", report)
+        self.assertNotIn("脚本侧判定失败", report)
+
+    def test_script_side_attribution(self):
+        report = m.build_report({"logged_in": True, "username": "u",
+                                 "expire_date": "23.12.2026", "expire_note": "",
+                                 "running_servers": "1"},
+                                {"skipped": False, "server_id": "srv1",
+                                 "status_before": "offline", "status_after": "offline",
+                                 "action_taken": "none", "state_source": "resources",
+                                 "error": "电源指令失败 HTTP 422"})
+        self.assertIn("脚本侧判定失败", report)
+
+    def test_renewal_line_present_on_login(self):
+        report = m.build_report({"logged_in": True, "username": "u",
+                                 "expire_date": "23.12.2026", "expire_note": "",
+                                 "running_servers": "1"}, {"skipped": True})
+        self.assertIn("续期", report)
+        self.assertIn("已完成", report)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
