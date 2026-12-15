@@ -457,6 +457,17 @@ def check_dashboard_html(html, final_url):
     if m2:
         info["running_servers"] = m2.group(1)
 
+    # 诊断：把 SERVICE EXPIRE / Discord 成员相关的条款原文抠出来
+    # （面板写明「离开 Discord 成员资格会删除服务器」，必须确认账号还在群里）
+    _txt = re.sub(r"<script.*?</script>", " ", html, flags=re.S | re.I)
+    _txt = re.sub(r"<style.*?</style>", " ", _txt, flags=re.S | re.I)
+    _txt = re.sub(r"<[^>]+>", " ", _txt)
+    _txt = re.sub(r"\s+", " ", _txt)
+    for kw in ("SERVICE EXPIRE", "Discord"):
+        for m in list(re.finditer(re.escape(kw), _txt, flags=re.I))[:4]:
+            seg = _txt[max(0, m.start() - 220):m.start() + 320].strip()
+            print(f"    [诊断] 条款<{kw}>: {seg}")
+
     # 诊断：Dashboard 里有没有自助 reinstall / renew 按钮（有就能绕开坏掉的节点）
     hits = [kw for kw in ("reinstall", "renew", "reboot", "reset", "expire", "suspend")
             if kw in html.lower()]
