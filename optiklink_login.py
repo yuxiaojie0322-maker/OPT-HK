@@ -622,6 +622,23 @@ def get_server_state_only(session, identifier):
           f"state={attrs.get('state')!r} status={attrs.get('status')!r} "
           f"utilization={attrs.get('utilization')!r}")
     print(f"    [调试] meta={data.get('meta')!r}")
+    # 诊断：把关键属性和节点信息打出来（不打印 sftp_details 等敏感字段）
+    diag = {k: v for k, v in attrs.items()
+            if k not in ("sftp_details", "description", "invocation", "docker_image",
+                         "feature_limits", "limits", "egg_features", "relationships")}
+    print(f"    [诊断] attributes = {diag}")
+    print(f"    [诊断] node = {attrs.get('node')!r}")
+    try:
+        rn = session.get(f"{PANEL_URL}/api/client/nodes", headers=panel_headers(), timeout=15)
+        if rn.status_code == 200:
+            for nd in (rn.json().get("data") or []):
+                na = nd.get("attributes") or {}
+                print(f"    [诊断] 节点 {na.get('name')!r} 在线={na.get('online')!r} "
+                      f"可用资源={na.get('available_memory')} 可用磁盘={na.get('available_disk')}")
+        else:
+            print(f"    [诊断] 节点列表 HTTP {rn.status_code}")
+    except Exception as e:
+        print(f"    [诊断] 节点列表异常 {e}")
     # 最后再试列表端点：/api/client 里每台机器也带 attributes.current_state
     try:
         r2 = session.get(f"{PANEL_URL}/api/client", headers=panel_headers(), timeout=15)
