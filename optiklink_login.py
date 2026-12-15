@@ -716,6 +716,7 @@ def check_and_start_server(session):
     try:
         identifier = get_server_identifier(session)
         result["server_id"] = identifier
+        mem, cpu = 0, 0
         try:
             state, mem, cpu = get_server_resources(session, identifier)
             result["state_source"] = "resources"
@@ -762,6 +763,16 @@ def check_and_start_server(session):
                 else:
                     print("    ✅ 正在启动中，资源已动，等待完成")
                     result["status_after"] = "starting"
+        elif (state.lower() == "running" and result.get("state_source") == "resources"
+              and mem < 1024 ** 2 and cpu <= 0):
+            # 资源接口能通，但面板报 running 而内存/CPU 全 0：容器其实没真跑起来
+            # （agent 起不来）。跟 state=starting 卡死是同一类问题，必须 restart。
+            # 注意只能对 state_source=resources 生效：panel_db 兜底时 mem/cpu 恒为 0，
+            # 那是"接口不可达"造成的，不代表容器假运行。
+            print("    ⚠️ running 但资源全 0 —— 判定容器假运行，发送 restart...")
+            send_power_action(session, identifier, "restart")
+            result["action_taken"] = "restart"
+            result["restart_reason"] = "容器假运行（running 但资源全 0）"
         elif state.lower() in ("unknown", "unavailable", "none"):
             # 面板库也拿不到状态：Wings 失联时 Pterodactyl 就会记成 unknown，
             # 这台机器实际上等于掉了。直接 restart 把它拉起来。

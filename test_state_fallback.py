@@ -118,3 +118,47 @@ class TestFallback(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class ZeroResourceSession(FakeSession):
+    """资源接口正常返回，但容器没真跑：state=running 而内存 CPU 全 0。"""
+
+    def __init__(self, panel_state="running"):
+        super().__init__(panel_state, resources_status=200)
+
+    def get(self, url, headers=None, timeout=None):
+        if url.endswith("/resources"):
+            return FakeResp(200, {"attributes": {"current_state": "running",
+                                                 "resources": {"memory_bytes": 0,
+                                                               "cpu_absolute": 0.0}}})
+        return super().get(url, headers=headers, timeout=timeout)
+
+
+class TestFakeRunning(unittest.TestCase):
+    """面板报 running 但资源全 0 = 容器假运行，必须 restart。"""
+
+    def _run(self):
+        m.PANEL_API_KEY = "fake"
+        m.PANEL_SERVER_ID = "srv1"
+        m.SERVER_START_WAIT = 1
+        m.STUCK_CHECK_ROUNDS = 1
+        m.STUCK_CHECK_INTERVAL = 0
+        m.PANEL_RETRY_TIMES = 2
+        m.PANEL_RETRY_DELAY = 0
+        s = ZeroResourceSession()
+        res = m.check_and_start_server(s)
+        return res, s
+
+    def test_fake_running_triggers_restart(self):
+        res, s = self._run()
+        self.assertNotIn("error", res, res)
+        self.assertEqual(res["state_source"], "resources")
+        self.assertEqual(res["action_taken"], "restart")
+        self.assertIn("restart", s.power_calls)
+
+    def test_panel_db_running_is_not_treated_as_fake(self):
+        # panel_db 兜底时 mem/cpu 恒为 0，不能误判成假运行
+        res, s = run_check("running")
+        self.assertEqual(res["state_source"], "panel_db")
+        self.assertEqual(res["action_taken"], "none")
+        self.assertEqual(s.power_calls, [])
