@@ -280,6 +280,30 @@ var w = document.querySelector('.cf-turnstile');
 var r = w ? w.getBoundingClientRect() : null;
 return r ? (Math.round(r.width) + 'x' + Math.round(r.height)) : '';
 """.strip()
+CONSOLE_HOOK_JS = """
+window.__tsLogs = [];
+(function () {
+  function push(kind, args) {
+    try {
+      var s = Array.prototype.slice.call(args).map(function (x) {
+        return (typeof x === 'string') ? x : (function () { try { return JSON.stringify(x); } catch (e) { return String(x); } })();
+      }).join(' ');
+      window.__tsLogs.push(kind + ' ' + s);
+      if (window.__tsLogs.length > 60) { window.__tsLogs.shift(); }
+    } catch (e) {}
+  }
+  var ce = console.error, cw = console.warn, cl = console.log;
+  console.error = function () { push('ERR', arguments); return ce.apply(console, arguments); };
+  console.warn = function () { push('WARN', arguments); return cw.apply(console, arguments); };
+  console.log = function () { push('LOG', arguments); return cl.apply(console, arguments); };
+  window.addEventListener('error', function (e) { push('ONERROR', [e.message + ' @' + (e.filename || '') + ':' + e.lineno]); });
+  window.addEventListener('unhandledrejection', function (e) { push('REJECT', [String((e.reason && e.reason.message) || e.reason)]); });
+})();
+""".strip()
+TURNSTILE_LOG_JS = """
+var a = window.__tsLogs || [];
+return a.slice(-12).join(' | ').slice(0, 600);
+""".strip()
 TURNSTILE_PAGE_RECT_JS = """
 var w = document.querySelector('.cf-turnstile');
 var r = w ? w.getBoundingClientRect() : null;
@@ -468,6 +492,43 @@ def cdp_click_turnstile(sb, dx=28, dy=32):
         return False
 
 
+def read_turnstile_iframe_text(sb):
+    """用 CDP 开 isolated world 进 Turnstile 的跨域 iframe，读里面的字和链接。
+
+    closed shadow root 里那个 iframe 是跨域的，页面 JS 进不去；
+    但 CDP 不受同源策略限制，能看到 "Error 300xxx" / Troubleshoot 链接。
+    """
+    out = []
+    try:
+        drv = sb.driver
+        tree = drv.execute_cdp_cmd("Page.getFrameTree", {})
+        frames = []
+
+        def walk(node):
+            frames.append(node.get("frame", {}))
+            for c in (node.get("childFrames") or []):
+                walk(c)
+
+        walk(tree.get("frameTree", {}))
+        for fr in frames:
+            url = fr.get("url", "")
+            if "challenges.cloudflare.com" not in url:
+                continue
+            ctx = drv.execute_cdp_cmd("Page.createIsolatedWorld",
+                                      {"frameId": fr["id"], "worldName": "tsprobe"})
+            cid = ctx["executionContextId"]
+            res = drv.execute_cdp_cmd("Runtime.evaluate", {
+                "contextId": cid, "returnByValue": True,
+                "expression": ("var t = document.body ? document.body.innerText.slice(0, 200) : '(no body)';"
+                               "var ls = Array.prototype.slice.call(document.querySelectorAll('a'))"
+                               ".map(function (a) { return a.href; }).join(' ');"
+                               "t + ' || ' + ls")})
+            out.append(url[:90] + " => " + str(res.get("result", {}).get("value"))[:400])
+    except Exception as e:
+        out.append(f"iframe 读取失败: {e}")
+    return out
+
+
 def dump_turnstile_shot(sb, tag="shot", full=True):
     """截图打进日志（base64）：一张 widget 区域（页面坐标裁剪）+ 一张整屏。
 
@@ -593,6 +654,11 @@ def browser_login(callback_url):
         kwargs["proxy"] = proxy
 
     with SB(**kwargs) as sb:
+        try:
+            sb.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
+                                      {"source": CONSOLE_HOOK_JS})
+        except Exception as e:
+            print(f"    ⚠️ 注入 console 钩子失败: {e}")
         sb.uc_open_with_reconnect(callback_url, reconnect_time=5.0)
         time.sleep(3)
 
@@ -635,6 +701,12 @@ def browser_login(callback_url):
                             print(f"    ⚠️ 打开回调链接失败: {e}")
                         time.sleep(3)
                     continue
+                for _line in read_turnstile_iframe_text(sb):
+                    print(f"    [诊断] iframe: {_line}")
+                try:
+                    print(f"    [诊断] console: {sb.execute_script(TURNSTILE_LOG_JS)}")
+                except Exception as _e:
+                    print(f"    ⚠️ console 读取失败: {_e}")
                 dump_turnstile_shot(sb, "final")
                 try:
                     print("    [诊断] 验证页 HTML: "
