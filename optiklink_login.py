@@ -280,6 +280,12 @@ if (!w) { return ""; }
 var r = w.getBoundingClientRect();
 return Math.round(r.width) + "x" + Math.round(r.height);
 """.strip()
+TURNSTILE_RECT_JS = """
+var w = document.querySelector('.cf-turnstile');
+if (!w) { return ""; }
+var r = w.getBoundingClientRect();
+return Math.round(r.left) + "," + Math.round(r.top) + "," + Math.round(r.width) + "," + Math.round(r.height);
+""".strip()
 TURNSTILE_DIAG_JS = r"""
 var w = document.querySelector('.cf-turnstile');
 var e = document.querySelector('input[name="cf-turnstile-response"]');
@@ -372,6 +378,27 @@ def click_turnstile_checkbox(sb):
         except Exception:
             pass
         return False
+
+
+def dump_turnstile_shot(sb, tag="shot"):
+    """把 Turnstile widget 那块截图成 base64 打进日志。
+
+    新版 iframe 在 closed shadow root 里，JS 读不到里面的字（"Verification failed"、
+    错误码 300xxx 等），只能截图看。日志里一行 base64，本地解码就能看。
+    """
+    try:
+        rect = str(sb.execute_script(TURNSTILE_RECT_JS) or "")
+        x, y, w, h = (int(v) for v in rect.split(","))
+    except Exception as e:
+        print(f"    ⚠️ 截图跳过（拿不到 widget 坐标: {e}）")
+        return
+    try:
+        clip = {"x": max(0, x - 12), "y": max(0, y - 12),
+                "width": max(60, w + 24), "height": max(40, h + 24), "scale": 1}
+        res = sb.driver.execute_cdp_cmd("Page.captureScreenshot", {"format": "png", "clip": clip})
+        print(f"    [截图 {tag}] {(res or {}).get('data', '')}")
+    except Exception as e:
+        print(f"    ⚠️ 截图失败: {e}")
 
 
 def turnstile_click_until_token(sb):
@@ -508,6 +535,7 @@ def browser_login(callback_url):
                             print(f"    ⚠️ 打开回调链接失败: {e}")
                         time.sleep(3)
                     continue
+                dump_turnstile_shot(sb, "final")
                 try:
                     print("    [诊断] 验证页 HTML: "
                           + mask_url(re.sub(r"\s+", " ", sb.get_page_source())[:1500]))
