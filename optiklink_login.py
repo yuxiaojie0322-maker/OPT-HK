@@ -288,6 +288,10 @@ if (w) {
   o.iframe_title = iw ? iw.getAttribute('title') : null;
 }
 o.iframe_src = f ? String(f.src).slice(0, 120) : null;
+o.turnstile_lib = typeof window.turnstile;
+o.iframes = Array.prototype.slice.call(document.querySelectorAll('iframe')).map(function(x){ return String(x.src).slice(0, 90); });
+o.cf_res = (performance.getEntriesByType('resource') || []).filter(function(r){ return r.name.indexOf('cloudflare') >= 0; }).map(function(r){ return r.name.slice(0, 70) + ' size=' + r.transferSize + ' dur=' + Math.round(r.duration); });
+o.html = w ? String(w.outerHTML).slice(0, 400) : null;
 o.text = (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300);
 return JSON.stringify(o);
 """.strip()

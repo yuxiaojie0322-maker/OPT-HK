@@ -98,6 +98,12 @@ jobs:
           [ -n "$PROXY_IP" ] || { echo "❌ 代理出口不通"; tail -30 /tmp/xray.log; exit 1; }
           echo "✅ 出口 IP: $PROXY_IP"
 
+          # Turnstile 前端脚本能不能从出口 IP 拿到 —— 拿不到 widget 就是个空 div，
+          # 点击只会点到提交按钮（页面回 Wrong Answer），日志里看着像"令牌未获取"
+          echo "=== Turnstile api.js 可达性 ==="
+          curl -sSL -m 25 -o /tmp/turnstile_api.js -w "api.js HTTP %{http_code} size %{size_download}\n" \
+            --socks5-hostname 127.0.0.1:10808 https://challenges.cloudflare.com/turnstile/v0/api.js || echo "api.js 拉取失败"
+
       - name: 执行自动登录 + 服务器保活
         id: login
         env:
