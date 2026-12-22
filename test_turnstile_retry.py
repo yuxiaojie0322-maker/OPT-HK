@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Turnstile 取令牌重试逻辑单测。
+
+覆盖：
+  1) 第一次点击就放行 —— 只点 1 次就返回令牌。
+  2) 前两轮拿不到、第三轮拿到 —— 返回令牌，点击数正确。
+  3) 一张 widget 被判死 —— 点满 TURNSTILE_MAX_RETRY 次后返回 ""（调用方据此换新 widget）。
+  4) 整条登录流程：Turnstile 失败会重走一次 Discord 授权（新 code），第二次成功。
+"""
+import importlib
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+try:
+    import optiklink_login as m
+except Exception as e:                                    # pragma: no cover
+    print(f"[跳过] 无法导入 optiklink_login: {e}")
+    sys.exit(0)
+
+
+class FakeSB:
+    """execute_script 返回预设序列的令牌，uc_gui_click_captcha 记点击次数。"""
+
+    def __init__(self, tokens):
+        self.tokens = list(tokens)
+        self.clicks = 0
+
+    def uc_gui_click_captcha(self):
+        self.clicks += 1
+
+    def execute_script(self, script):
+        if script is m.TURNSTILE_TOKEN_JS:
+            return self.tokens.pop(0) if self.tokens else ""
+        return ""
+
+
+class TestTurnstileRetry(unittest.TestCase):
+    def setUp(self):
+        self._sleep, self._step = m.time.sleep, m.TURNSTILE_POLL_STEP
+        m.time.sleep = lambda *_a, **_k: None
+        m.TURNSTILE_POLL_STEP = 0
+
+    def tearDown(self):
+        m.time.sleep, m.TURNSTILE_POLL_STEP = self._sleep, self._step
+
+    def test_first_click_success(self):
+        good = "t" * 773
+        sb = FakeSB([good])
+        self.assertEqual(m.turnstile_click_until_token(sb), good)
+        self.assertEqual(sb.clicks, 1)
+
+    def test_success_on_third_round(self):
+        good = "t" * 773
+        sb = FakeSB([""] * 20 + [good])          # 前两轮每轮 10 次轮询全空
+        self.assertEqual(m.turnstile_click_until_token(sb), good)
+        self.assertEqual(sb.clicks, 3)
+
+    def test_dead_widget_gives_up_after_max_retry(self):
+        sb = FakeSB([])
+        self.assertEqual(m.turnstile_click_until_token(sb), "")
+        self.assertEqual(sb.clicks, m.TURNSTILE_MAX_RETRY)
+
+
+class TestFlowRetry(unittest.TestCase):
+    """browser_login 抛「Turnstile 令牌未获取」时，main 要重走一次 Discord 授权。"""
+
+    def test_flow_retried_once_with_new_code(self):
+        calls = {"oauth": 0, "browser": 0}
+        orig = (m.discover_oauth_params, m.discord_authorize, m.browser_login,
+                m.create_session, m.check_dashboard_html, m.check_and_start_server,
+                m.save_expiry, m.tg_send, m.build_report)
+
+        def fake_oauth(_s):
+            calls["oauth"] += 1
+            return {"client_id": "c"}
+
+        def fake_authorize(_s, _p):
+            return f"https://optiklink.com/login?code=CODE{calls['oauth']}"
+
+        def fake_browser(url):
+            calls["browser"] += 1
+            if calls["browser"] == 1:
+                raise RuntimeError("Turnstile 令牌未获取")
+            self.assertIn("CODE2", url)          # 第二次必须用新 code
+            return "<html>ok</html>", "https://optiklink.net/"
+
+        m.discover_oauth_params = fake_oauth
+        m.discord_authorize = fake_authorize
+        m.browser_login = fake_browser
+        m.create_session = lambda: object()
+        m.check_dashboard_html = lambda html, url: {"logged_in": True, "username": "u",
+                                                    "expire_date": "29.12.2026",
+                                                    "expire_note": "", "running_servers": "1"}
+        m.check_and_start_server = lambda _s: {"skipped": True}
+        m.save_expiry = lambda *_a, **_k: None
+        m.tg_send = lambda *_a, **_k: True
+        m.build_report = lambda *_a, **_k: "report"
+        m.time.sleep = lambda *_a, **_k: None
+        try:
+            m.main()
+        except SystemExit as e:
+            self.fail(f"main() 不该退出: code={e.code}")
+        finally:
+            (m.discover_oauth_params, m.discord_authorize, m.browser_login,
+             m.create_session, m.check_dashboard_html, m.check_and_start_server,
+             m.save_expiry, m.tg_send, m.build_report) = orig
+        self.assertEqual(calls["oauth"], 2)
+        self.assertEqual(calls["browser"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

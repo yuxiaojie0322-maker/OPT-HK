@@ -266,8 +266,37 @@ TURNSTILE_TOKEN_JS = (
     'var e=document.querySelector(\'input[name="cf-turnstile-response"]\');'
     'return e ? String(e.value) : "";'
 )
-TURNSTILE_MAX_RETRY = 5      # 令牌没放行就再点一次 Turnstile 并重等，最多这些轮
+TURNSTILE_MAX_RETRY = 3      # 同一张 widget 上最多点几次；被判死的 widget 点再多也不放行
 TURNSTILE_POLL_STEP = 4       # 每轮轮询的等待秒数
+VERIFY_PAGE_ATTEMPTS = 2     # Quick Verification 页最多换几次新 widget（重载整页）
+LOGIN_FLOW_ATTEMPTS = 2      # 整条登录流程（新 Discord code + 新浏览器会话）最多跑几次
+TURNSTILE_DIAG_JS = r"""
+(function(){
+  var w = document.querySelector('.cf-turnstile');
+  var e = document.querySelector('input[name="cf-turnstile-response"]');
+  var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+  var o = {widget: !!w, token_len: e ? String(e.value).length : -1};
+  if (w) {
+    o.state = w.getAttribute('data-state');
+    o.size = w.getAttribute('data-size');
+    o.appearance = w.getAttribute('data-appearance');
+    o.sitekey = (w.getAttribute('data-sitekey') || '').slice(0, 10);
+    var iw = w.querySelector('iframe');
+    o.iframe_title = iw ? iw.getAttribute('title') : null;
+  }
+  o.iframe_src = f ? String(f.src).slice(0, 120) : null;
+  o.text = (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300);
+  return JSON.stringify(o);
+})()
+"""
+
+def turnstile_diag(sb):
+    """读 Turnstile widget 当前状态 + 页面文字：是没挑战、报错、还是被判死。"""
+    try:
+        return mask_url(sb.execute_script(TURNSTILE_DIAG_JS))
+    except Exception as e:
+        return f"diag 读取失败: {e}"
+
 MATH_VALUE_JS = (
     'var e=document.querySelector(\'input[name="math_answer"]\');'
     'return e ? String(e.value) : "";'
@@ -293,6 +322,23 @@ def set_math_answer(sb, answer):
     print(f"    答案填入读回: {got}")
     if got != want:
         raise RuntimeError(f"数学答案未填入（期望 {want}，实际 {got!r}）")
+
+def turnstile_click_until_token(sb):
+    """在同一张 Turnstile widget 上点最多 TURNSTILE_MAX_RETRY 次，返回拿到的令牌。
+
+    拿不到返回 ""。一张 widget 一旦被判死，再点只是重复同一个失败挑战 ——
+    所以调用方拿到 "" 后必须换新 widget（重载页面），而不是继续点。
+    """
+    token = ""
+    for t in range(1, TURNSTILE_MAX_RETRY + 1):
+        sb.uc_gui_click_captcha()
+        for _ in range(10):
+            time.sleep(TURNSTILE_POLL_STEP)
+            token = sb.execute_script(TURNSTILE_TOKEN_JS)
+            if len(token) > 50:
+                return token
+        print(f"    ⚠️ Turnstile 未放行（第 {t}/{TURNSTILE_MAX_RETRY} 次），再点一次...")
+    return token
 
 def sb_proxy():
     """requests 用的 socks5h:// 换成 Chrome --proxy-server 认识的 socks5://"""
@@ -372,7 +418,7 @@ def browser_login(callback_url):
         sb.uc_open_with_reconnect(callback_url, reconnect_time=5.0)
         time.sleep(3)
 
-        for attempt in range(1, 4):
+        for attempt in range(1, VERIFY_PAGE_ATTEMPTS + 1):
             if not sb.is_element_present('input[name="math_answer"]'):
                 break          # 没有验证页，登录已直接完成
             print(f"[C2] Quick Verification（第 {attempt} 次）...")
@@ -387,18 +433,35 @@ def browser_login(callback_url):
 
             # 令牌失败就重试：CF 偶发不给放行（今天两次 schedule 都死在这），
             # 一次拿不到直接 raise 会让整次运行白挂。重试 N 轮，全失败才抛。
-            token = ""
-            for t in range(1, TURNSTILE_MAX_RETRY + 1):
-                sb.uc_gui_click_captcha()
-                for _ in range(10):
-                    time.sleep(TURNSTILE_POLL_STEP)
-                    token = sb.execute_script(TURNSTILE_TOKEN_JS)
-                    if len(token) > 50:
-                        break
-                if len(token) > 50:
-                    break
-                print(f"    ⚠️ Turnstile 未放行（第 {t}/{TURNSTILE_MAX_RETRY} 次），再点一次...")
+            token = turnstile_click_until_token(sb)
             if len(token) <= 50:
+                # 一张 widget 被判死之后再点它永远不放行 —— 必须换一张新挑战。
+                # 诊断先打出来（state/iframe/页面文字），别让下次只剩一句"令牌未获取"。
+                print(f"    [诊断] Turnstile: {turnstile_diag(sb)}")
+                if attempt < VERIFY_PAGE_ATTEMPTS:
+                    print("    ↻ widget 已判死，重载页面换新挑战...")
+                    try:
+                        sb.open(sb.get_current_url())
+                    except Exception as e:
+                        print(f"    ⚠️ 重载当前页失败（{e}），改 refresh")
+                        try:
+                            sb.refresh()
+                        except Exception:
+                            pass
+                    time.sleep(4)
+                    if not sb.is_element_present('input[name="math_answer"]'):
+                        print("    ↻ 重载后没有验证表单，改回原始回调链接")
+                        try:
+                            sb.open(callback_url)
+                        except Exception as e:
+                            print(f"    ⚠️ 打开回调链接失败: {e}")
+                        time.sleep(3)
+                    continue
+                try:
+                    print("    [诊断] 验证页 HTML: "
+                          + mask_url(re.sub(r"\s+", " ", sb.get_page_source())[:1500]))
+                except Exception:
+                    pass
                 raise RuntimeError("Turnstile 令牌未获取")
             print(f"    Turnstile 令牌长度 {len(token)}，提交中...")
             # 错误页把「答案错」和「令牌被拒」混在同一页面，提交前再读一次答案好区分
@@ -927,9 +990,19 @@ def main():
     server_result = {"skipped": True}
 
     try:
-        oauth_params = discover_oauth_params(session)
-        callback_url = discord_authorize(session, oauth_params)
-        html, final_url = browser_login(callback_url)
+        for flow_try in range(1, LOGIN_FLOW_ATTEMPTS + 1):
+            try:
+                oauth_params = discover_oauth_params(session)
+                callback_url = discord_authorize(session, oauth_params)
+                html, final_url = browser_login(callback_url)
+                break
+            except RuntimeError as e:
+                # 只有 Turnstile 没放行才重走整条流程（新 Discord code + 新浏览器会话）：
+                # 同 IP 上光重载页面救不回来时，换个会话常常能过。
+                if "Turnstile 令牌未获取" not in str(e) or flow_try >= LOGIN_FLOW_ATTEMPTS:
+                    raise
+                print(f"⚠️ 第 {flow_try}/{LOGIN_FLOW_ATTEMPTS} 次登录流程失败（{e}），重走 Discord 授权再试...")
+                time.sleep(10)
         print(f"[D] Dashboard... 最终URL: {mask_url(final_url)}")
         info = check_dashboard_html(html, final_url)
         if info.get("expire_date"):

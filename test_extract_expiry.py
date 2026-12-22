@@ -5,9 +5,12 @@
   - 12-10 关键词邻近匹配成功 -> 18.12.2026
   - 12-11 起关键词匹配失效，页面首个日期变成「当天」-> 报告一路显示 -1 天
 """
-import sys, importlib.util, datetime
+import os, sys, importlib.util, datetime
 
-spec = importlib.util.spec_from_file_location("ol", "/home/ubuntu/Hermes/work/OPT-EU/optiklink_login.py")
+# 按本文件所在目录找 optiklink_login.py —— 写死 OPT-EU 的绝对路径时，
+# 在 US/HK 仓库里跑测的其实还是 EU 那份代码。
+_here = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("ol", os.path.join(_here, "optiklink_login.py"))
 ol = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ol)
 
@@ -46,7 +49,10 @@ for raw, want in [("11.12.2026","11.12.2026"), ("2026-12-11","11.12.2026"), ("20
 
 # build_report 的天数计算：到期当天应为 0，不是 -1
 # （真实场景：12-14 20:02 抓到的到期日是 14.12.2026，旧代码用时间戳相减去算成 -1）
-info = {"logged_in": True, "username": "u", "expire_date": "15.12.2026", "expire_note": "x"}
+# 日期取当天（UTC）—— 写死的日期过一天就变负数，测试天天假红
+_today_utc = datetime.datetime.now(datetime.timezone.utc).date()
+info = {"logged_in": True, "username": "u",
+        "expire_date": _today_utc.strftime("%d.%m.%Y"), "expire_note": "x"}
 rep = ol.build_report(info, {"skipped": True})
 if "**剩余天数**: 0 天" not in rep:
     fail += 1
