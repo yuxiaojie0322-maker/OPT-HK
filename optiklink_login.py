@@ -364,6 +364,12 @@ def click_turnstile_checkbox(sb):
         print(f"    ⚠️ Turnstile widget 还没渲染出来（box={box or '?'}），跳过点击")
         return False
     try:
+        rect = str(sb.execute_script(TURNSTILE_RECT_JS) or "")
+        rx, ry = (int(v) for v in rect.split(",")[:2])
+        print(f"    [probe] widget 内 (+28,+32) -> {js_probe_point(sb, rx + 28, ry + 32)}")
+    except Exception:
+        pass
+    try:
         from seleniumbase.core.browser_launcher import get_gui_element_position, uc_gui_click_x_y
         i_x, i_y = get_gui_element_position(sb.driver, ".cf-turnstile")
         x, y = i_x + 28, i_y + 32
@@ -379,7 +385,17 @@ def click_turnstile_checkbox(sb):
         return False
 
 
-def cdp_click_turnstile(sb):
+def js_probe_point(sb, px, py):
+    """看看 viewport 坐标 (px,py) 上到底是什么元素 —— 点歪了立刻能看出来。"""
+    try:
+        js = ("var e = document.elementFromPoint(%d, %d);\n"
+              "return e ? (e.tagName + '.' + (e.className || '') + '#' + (e.id || '')) : 'null';" % (px, py))
+        return str(sb.execute_script(js))
+    except Exception as e:
+        return f"probe失败: {e}"
+
+
+def cdp_click_turnstile(sb, dx=28, dy=32):
     """用 CDP 的鼠标事件点 widget（viewport 坐标）。
 
     不依赖窗口焦点和屏幕坐标换算，pyautogui 那条路没反应时用它兜底。
@@ -392,7 +408,8 @@ def cdp_click_turnstile(sb):
         return False
     if w < 100 or h < 20:
         return False
-    px, py = x + 28, y + 32
+    px, py = x + dx, y + dy
+    print(f"    [probe] ({px},{py}) -> {js_probe_point(sb, px, py)}")
     try:
         drv = sb.driver
         for ev in ("mouseMoved", "mousePressed", "mouseReleased"):
@@ -407,24 +424,26 @@ def cdp_click_turnstile(sb):
 
 
 def dump_turnstile_shot(sb, tag="shot"):
-    """把 Turnstile widget 那块截图成 base64 打进日志。
+    """截图打进日志（base64）：一张 widget 区域（页面坐标裁剪）+ 一张整屏。
 
     新版 iframe 在 closed shadow root 里，JS 读不到里面的字（"Verification failed"、
-    错误码 300xxx 等），只能截图看。日志里一行 base64，本地解码就能看。
+    错误码 300xxx 等），只能看图。整屏那张是兜底：裁剪坐标万一算错，还有全图。
     """
     try:
-        rect = str(sb.execute_script(TURNSTILE_RECT_JS) or "")
+        rect = str(sb.execute_script(TURNSTILE_PAGE_RECT_JS) or "")
         x, y, w, h = (int(v) for v in rect.split(","))
+        clip = {"x": max(0, x - 20), "y": max(0, y - 20),
+                "width": max(80, w + 40), "height": max(60, h + 40), "scale": 1}
+        res = sb.driver.execute_cdp_cmd("Page.captureScreenshot", {
+            "format": "png", "clip": clip, "captureBeyondViewport": True})
+        print(f"    [截图裁剪 {tag}] {(res or {}).get('data', '')}")
     except Exception as e:
-        print(f"    ⚠️ 截图跳过（拿不到 widget 坐标: {e}）")
-        return
+        print(f"    ⚠️ 裁剪截图失败: {e}")
     try:
-        clip = {"x": max(0, x - 12), "y": max(0, y - 12),
-                "width": max(60, w + 24), "height": max(40, h + 24), "scale": 1}
-        res = sb.driver.execute_cdp_cmd("Page.captureScreenshot", {"format": "png", "clip": clip})
-        print(f"    [截图 {tag}] {(res or {}).get('data', '')}")
+        res = sb.driver.execute_cdp_cmd("Page.captureScreenshot", {"format": "png"})
+        print(f"    [截图全屏 {tag}] {(res or {}).get('data', '')}")
     except Exception as e:
-        print(f"    ⚠️ 截图失败: {e}")
+        print(f"    ⚠️ 全屏截图失败: {e}")
 
 
 def turnstile_click_until_token(sb):
@@ -436,9 +455,11 @@ def turnstile_click_until_token(sb):
     token = ""
     for t in range(1, TURNSTILE_MAX_RETRY + 1):
         if t == 1:
-            click_turnstile_checkbox(sb)   # pyautogui 屏幕坐标点击（UC 原生那条路）
+            click_turnstile_checkbox(sb)        # pyautogui 屏幕坐标点击（UC 原生那条路）
+        elif t == 2:
+            cdp_click_turnstile(sb, 28, 32)     # 没反应就换 CDP 鼠标事件再试
         else:
-            cdp_click_turnstile(sb)        # 没反应就换 CDP 鼠标事件再试
+            cdp_click_turnstile(sb, 150, 36)    # 还没反应就点 widget 正中
         for _ in range(10):
             time.sleep(TURNSTILE_POLL_STEP)
             token = sb.execute_script(TURNSTILE_TOKEN_JS)

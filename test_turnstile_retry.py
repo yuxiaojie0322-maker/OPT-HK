@@ -47,7 +47,7 @@ class TestTurnstileRetry(unittest.TestCase):
         m.TURNSTILE_POLL_STEP = 0
         # 真实点击走 seleniumbase 坐标 API（测试环境没装），这里换成假点击
         m.click_turnstile_checkbox = lambda sb: (sb.uc_gui_click_captcha(), True)[1]
-        m.cdp_click_turnstile = lambda sb: (sb.uc_gui_click_captcha(), True)[1]
+        m.cdp_click_turnstile = lambda sb, *_a, **_k: (sb.uc_gui_click_captcha(), True)[1]
 
     def tearDown(self):
         m.time.sleep, m.TURNSTILE_POLL_STEP = self._sleep, self._step
