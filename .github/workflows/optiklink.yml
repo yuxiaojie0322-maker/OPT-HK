@@ -2,10 +2,11 @@ name: OptikLink 自动登录 + 服务器保活
 
 on:
   schedule:
-    # 每天跑一次，但只有"距上次成功登录 >= 6 天"才真登录（gate 步骤判断）：
+    # 每天跑一次，但只有"距上次成功登录 >= 2 天"才真登录（gate 步骤判断）：
     # 登录要开浏览器 + 走家宽出口，其余天只走面板 API 保活，不开浏览器不烧家宽流量。
     # OptikLink ToS: 7 天不登录 -> 删除；3 天不登录 -> 关机（每日保活会把它 start 回来）。
     # 每天触发还兼作失败重试：登录那天失败了，第二天 gate 仍为 need=1 会再试。
+    # 间隔 2 天 = 留一天余量（站点规则：超过 3 天不登录就关服，7 天删服）。
     - cron: '17 2 * * *'
   workflow_dispatch:
 
@@ -25,12 +26,12 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 今天要不要登录？（距上次成功 >= 6 天才登录）
+      - name: 今天要不要登录？（距上次成功 >= 2 天才登录）
         id: gate
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import datetime, os
-          interval = int(os.environ.get("LOGIN_INTERVAL_DAYS", "6"))
+          interval = int(os.environ.get("LOGIN_INTERVAL_DAYS", "2"))
           need = "1"
           if os.path.exists("last_login.txt"):
               try:
