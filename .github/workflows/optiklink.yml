@@ -2,9 +2,10 @@ name: OptikLink 自动登录 + 服务器保活
 
 on:
   schedule:
-    # OptikLink ToS: 每 3 天不登录 -> 免费机离线；7 天不登录 -> 删除。
-    # 所以必须"每天"跑，靠第 3 天兜底会把 3 天窗口卡到边界上。
-    # UTC 02:17 是 GitHub schedule 高峰后最不容易被丢的时段。
+    # 每天跑一次，但只有"距上次成功登录 >= 6 天"才真登录（gate 步骤判断）：
+    # 登录要开浏览器 + 走家宽出口，其余天只走面板 API 保活，不开浏览器不烧家宽流量。
+    # OptikLink ToS: 7 天不登录 -> 删除；3 天不登录 -> 关机（每日保活会把它 start 回来）。
+    # 每天触发还兼作失败重试：登录那天失败了，第二天 gate 仍为 need=1 会再试。
     - cron: '17 2 * * *'
   workflow_dispatch:
 
@@ -24,16 +25,38 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
+      - name: 今天要不要登录？（距上次成功 >= 6 天才登录）
+        id: gate
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import datetime, os
+          interval = int(os.environ.get("LOGIN_INTERVAL_DAYS", "6"))
+          need = "1"
+          if os.path.exists("last_login.txt"):
+              try:
+                  last = datetime.date.fromisoformat(open("last_login.txt").read().strip()[:10])
+                  days = (datetime.datetime.now(datetime.timezone.utc).date() - last).days
+                  need = "1" if days >= interval else "0"
+                  print("days_since=%d" % days)
+              except Exception as e:
+                  print("parse_error=%s" % e)
+          print("need=%s" % need)
+          PY
+          tail -3 "$GITHUB_OUTPUT"
+
       - name: 安装 Python
+        if: steps.gate.outputs.need == '1'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: 安装依赖
+        if: steps.gate.outputs.need == '1'
         run: |
           pip install --quiet requests cloudscraper "requests[socks]" seleniumbase pyvirtualdisplay
 
       - name: 安装浏览器依赖
+        if: steps.gate.outputs.need == '1'
         run: |
           set -uo pipefail
           sudo apt-get update -qq
@@ -47,6 +70,7 @@ jobs:
           python -m seleniumbase install chromedriver || echo "⚠️ chromedriver 预装失败，运行时再试"
 
       - name: 预检 — 必需 secret 是否就位
+        if: steps.gate.outputs.need == '1'
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           BOT_TOKEN:     ${{ secrets.BOT_TOKEN }}
@@ -62,6 +86,7 @@ jobs:
           echo "✅ 必需 secret 齐全"
 
       - name: 启动 Xray 代理
+        if: steps.gate.outputs.need == '1'
         env:
           VLESS_NODE: ${{ secrets.VLESS_NODE_OVERRIDE || secrets.VLESS_NODE }}
         run: |
@@ -104,7 +129,23 @@ jobs:
           curl -sSL -m 25 -o /tmp/turnstile_api.js -w "api.js HTTP %{http_code} size %{size_download}\n" \
             --socks5-hostname 127.0.0.1:10808 https://challenges.cloudflare.com/turnstile/v0/api.js || echo "api.js 拉取失败"
 
+      - name: 仅服务器保活（今天不登录，不开浏览器、不走代理）
+        if: steps.gate.outputs.need != '1'
+        env:
+          BOT_TOKEN:         ${{ secrets.BOT_TOKEN }}
+          CHAT_ID:           ${{ secrets.CHAT_ID }}
+          EXPIRE_DATE:       ${{ secrets.EXPIRE_DATE }}
+          PANEL_API_KEY:     ${{ secrets.PANEL_API_KEY }}
+          PANEL_SERVER_ID:   ${{ secrets.PANEL_SERVER_ID }}
+          PANEL_URL:         "https://control.optiklink.net"
+          SERVER_START_WAIT: "60"
+          KEEPALIVE_ONLY:    "1"
+        run: |
+          python3 -m pip install --quiet requests cloudscraper
+          python3 -u optiklink_login.py
+
       - name: 执行自动登录 + 服务器保活
+        if: steps.gate.outputs.need == '1'
         id: login
         env:
           DISCORD_TOKEN:        ${{ secrets.DISCORD_TOKEN }}
@@ -151,6 +192,7 @@ jobs:
           git add time.txt
           # expiry.txt 存着上次成功抓到的到期日，页面改版抓不到日期时用它兜底
           if [ -f expiry.txt ]; then git add expiry.txt; fi
+          if [ -f last_login.txt ]; then git add last_login.txt; fi
           if git diff --cached --quiet; then
             echo "无变化"
           else

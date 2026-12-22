@@ -52,6 +52,41 @@ PANEL_RETRY_DELAY    = int(os.environ.get("PANEL_RETRY_DELAY", "5"))
 EXPIRY_FILE         = os.environ.get("EXPIRY_FILE", "expiry.txt")
 
 
+LAST_LOGIN_FILE = os.environ.get("LAST_LOGIN_FILE", "last_login.txt")
+
+def load_last_login():
+    """上次成功登录的 UTC 日期（date 对象）或 None。"""
+    try:
+        with open(LAST_LOGIN_FILE, "r", encoding="utf-8") as f:
+            return datetime.strptime(f.read().strip()[:10], "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+def save_last_login():
+    try:
+        with open(LAST_LOGIN_FILE, "w", encoding="utf-8") as f:
+            f.write(datetime.now(timezone.utc).date().isoformat() + "\n")
+    except Exception as e:
+        print(f"⚠️ 写 {LAST_LOGIN_FILE} 失败: {e}")
+
+def keepalive_only():
+    """今天不登录，只走面板 API 保活（不开浏览器、不走代理、不烧家宽流量）。"""
+    print("\n========== 仅保活（今天不登录） ==========")
+    info = {"logged_in": False, "username": "N/A",
+            "expire_date": EXPIRE_DATE_RAW or load_expiry(),
+            "expire_note": "", "running_servers": "N/A"}
+    try:
+        server_result = check_and_start_server(panel_session())
+    except Exception as e:
+        print(f"❌ 保活失败: {e}")
+        tg_send("❌ OptikLink 保活失败", build_report(info, {"skipped": False, "error": str(e)[:100]}))
+        sys.exit(1)
+    print(f"    保活结果: {server_result}")
+    acted = (server_result.get("action_taken") not in (None, "none")) or ("error" in server_result)
+    if acted:
+        tg_send("🔄 OptikLink 保活", build_report(info, server_result))
+    print("✅ 保活完成（未登录）")
+
 def load_expiry():
     try:
         with open(EXPIRY_FILE, "r", encoding="utf-8") as f:
@@ -1234,6 +1269,14 @@ def main():
     print("OptikLink 自动登录 v6.0 (浏览器过 Turnstile 版)")
     print("="*55)
 
+    if os.environ.get("KEEPALIVE_ONLY") == "1":
+        keepalive_only()
+        return
+
+    _last = load_last_login()
+    if _last:
+        print(f"[信息] 上次成功登录: {_last.isoformat()}（{(datetime.now(timezone.utc).date() - _last).days} 天前）")
+
     print("\n========== 开始执行 ==========")
     session = create_session()
     info = {"logged_in": False, "username": "N/A", "expire_date": EXPIRE_DATE_RAW or load_expiry(),
@@ -1272,6 +1315,7 @@ def main():
         sys.exit(1)
 
     print("✅ 执行成功！")
+    save_last_login()
     report = build_report(info, server_result)
     tg_send("✅ OptikLink 签到成功", report)
 
