@@ -124,8 +124,10 @@ class TestScriptsCdpSafe(unittest.TestCase):
         for name in ("TURNSTILE_TOKEN_JS", "MATH_VALUE_JS", "TURNSTILE_DIAG_JS"):
             js = getattr(m, name)
             lines = [l for l in js.strip().splitlines() if l.strip()]
-            self.assertTrue(lines[-1].lstrip().startswith("return "), name)
-            self.assertEqual(sum("return " in l for l in lines), 1, name)
+            self.assertTrue(lines[-1].startswith("return "), name)
+            # 顶层 return 只能有最后一行那一个（map 回调里的 return 不算）
+            top_level = [l for l in lines if l.startswith("return ")]
+            self.assertEqual(len(top_level), 1, name)
 
     def test_diag_regex_has_single_backslash(self):
         self.assertIn("/\\s+/g", m.TURNSTILE_DIAG_JS)
