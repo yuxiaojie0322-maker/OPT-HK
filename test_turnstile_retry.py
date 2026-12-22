@@ -112,5 +112,40 @@ class TestFlowRetry(unittest.TestCase):
         self.assertEqual(calls["browser"], 2)
 
 
+class TestScriptsCdpSafe(unittest.TestCase):
+    """sb.open() 重载后 execute_script 切到 CDP 模式：只认「最后一行是 return <expr>」的多行脚本。
+
+    单行 `var e=...;return ...;` 在 CDP 里直接 SyntaxError: Illegal return statement
+    （12-22 重载后的真实故障）；IIFE 写法在 WebDriver 模式下又返回 None。
+    所以 JS 一律多行、return 独占最后一行。
+    """
+
+    def test_last_line_is_trailing_return(self):
+        for name in ("TURNSTILE_TOKEN_JS", "MATH_VALUE_JS", "TURNSTILE_DIAG_JS"):
+            js = getattr(m, name)
+            lines = [l for l in js.strip().splitlines() if l.strip()]
+            self.assertTrue(lines[-1].lstrip().startswith("return "), name)
+            self.assertEqual(sum("return " in l for l in lines), 1, name)
+
+    def test_diag_regex_has_single_backslash(self):
+        self.assertIn("/\\s+/g", m.TURNSTILE_DIAG_JS)
+
+
+class TestDiag(unittest.TestCase):
+    def test_diag_survives_none(self):
+        class SB:
+            def execute_script(self, _js):
+                return None
+        self.assertIn("diag 读取失败", m.turnstile_diag(SB()))
+
+    def test_diag_masks_code_param(self):
+        class SB:
+            def execute_script(self, _js):
+                return '{"text": "login?code=SECRET&iss=discord"}'
+        out = m.turnstile_diag(SB())
+        self.assertNotIn("SECRET", out)
+        self.assertIn("code=***", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

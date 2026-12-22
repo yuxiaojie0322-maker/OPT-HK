@@ -262,33 +262,35 @@ def discord_authorize(session, oauth_params):
 VERIFY_STRONG_RE = re.compile(r'<strong[^>]*>([^<]*)</strong>', re.I)
 VERIFY_TEXT_RE = re.compile(r'What\s+is\s+([0-9+\-×*/÷\s]+?)\s*\?', re.I)
 MATH_TOKEN_RE = re.compile(r'\d+|[+\-×*/÷]')
-TURNSTILE_TOKEN_JS = (
-    'var e=document.querySelector(\'input[name="cf-turnstile-response"]\');'
-    'return e ? String(e.value) : "";'
-)
+# 注意：这些脚本要能在两种模式下跑 —— UC 阶段走 WebDriver 的 execute_script
+# （整个脚本被包成函数体，顶层 return 合法），sb.open() 重载后切成 CDP 模式，
+# 那里只认「最后一行是 return <表达式>」的多行写法（单行 return 直接
+# SyntaxError: Illegal return statement）。所以一律写成多行、return 独占最后一行。
+TURNSTILE_TOKEN_JS = """
+var e = document.querySelector('input[name="cf-turnstile-response"]');
+return e ? String(e.value) : "";
+""".strip()
 TURNSTILE_MAX_RETRY = 3      # 同一张 widget 上最多点几次；被判死的 widget 点再多也不放行
 TURNSTILE_POLL_STEP = 4       # 每轮轮询的等待秒数
 VERIFY_PAGE_ATTEMPTS = 2     # Quick Verification 页最多换几次新 widget（重载整页）
 LOGIN_FLOW_ATTEMPTS = 2      # 整条登录流程（新 Discord code + 新浏览器会话）最多跑几次
 TURNSTILE_DIAG_JS = r"""
-(function(){
-  var w = document.querySelector('.cf-turnstile');
-  var e = document.querySelector('input[name="cf-turnstile-response"]');
-  var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-  var o = {widget: !!w, token_len: e ? String(e.value).length : -1};
-  if (w) {
-    o.state = w.getAttribute('data-state');
-    o.size = w.getAttribute('data-size');
-    o.appearance = w.getAttribute('data-appearance');
-    o.sitekey = (w.getAttribute('data-sitekey') || '').slice(0, 10);
-    var iw = w.querySelector('iframe');
-    o.iframe_title = iw ? iw.getAttribute('title') : null;
-  }
-  o.iframe_src = f ? String(f.src).slice(0, 120) : null;
-  o.text = (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300);
-  return JSON.stringify(o);
-})()
-"""
+var w = document.querySelector('.cf-turnstile');
+var e = document.querySelector('input[name="cf-turnstile-response"]');
+var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+var o = {widget: !!w, token_len: e ? String(e.value).length : -1};
+if (w) {
+  o.state = w.getAttribute('data-state');
+  o.size = w.getAttribute('data-size');
+  o.appearance = w.getAttribute('data-appearance');
+  o.sitekey = (w.getAttribute('data-sitekey') || '').slice(0, 10);
+  var iw = w.querySelector('iframe');
+  o.iframe_title = iw ? iw.getAttribute('title') : null;
+}
+o.iframe_src = f ? String(f.src).slice(0, 120) : null;
+o.text = (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300);
+return JSON.stringify(o);
+""".strip()
 
 def turnstile_diag(sb):
     """读 Turnstile widget 当前状态 + 页面文字：是没挑战、报错、还是被判死。"""
@@ -297,10 +299,10 @@ def turnstile_diag(sb):
     except Exception as e:
         return f"diag 读取失败: {e}"
 
-MATH_VALUE_JS = (
-    'var e=document.querySelector(\'input[name="math_answer"]\');'
-    'return e ? String(e.value) : "";'
-)
+MATH_VALUE_JS = """
+var e = document.querySelector('input[name="math_answer"]');
+return e ? String(e.value) : "";
+""".strip()
 
 def set_math_answer(sb, answer):
     """填数学答案并读回确认。
