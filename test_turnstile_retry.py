@@ -43,16 +43,19 @@ class TestTurnstileRetry(unittest.TestCase):
         self._sleep, self._step = m.time.sleep, m.TURNSTILE_POLL_STEP
         self._click = m.click_turnstile_checkbox
         self._cdp_click = m.cdp_click_turnstile
+        self._shot = m.dump_turnstile_shot
         m.time.sleep = lambda *_a, **_k: None
         m.TURNSTILE_POLL_STEP = 0
         # 真实点击走 seleniumbase 坐标 API（测试环境没装），这里换成假点击
         m.click_turnstile_checkbox = lambda sb: (sb.uc_gui_click_captcha(), True)[1]
         m.cdp_click_turnstile = lambda sb, *_a, **_k: (sb.uc_gui_click_captcha(), True)[1]
+        m.dump_turnstile_shot = lambda *_a, **_k: None
 
     def tearDown(self):
         m.time.sleep, m.TURNSTILE_POLL_STEP = self._sleep, self._step
         m.click_turnstile_checkbox = self._click
         m.cdp_click_turnstile = self._cdp_click
+        m.dump_turnstile_shot = self._shot
 
     def test_first_click_success(self):
         good = "t" * 773

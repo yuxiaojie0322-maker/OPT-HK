@@ -280,6 +280,11 @@ var w = document.querySelector('.cf-turnstile');
 var r = w ? w.getBoundingClientRect() : null;
 return r ? (Math.round(r.width) + 'x' + Math.round(r.height)) : '';
 """.strip()
+TURNSTILE_PAGE_RECT_JS = """
+var w = document.querySelector('.cf-turnstile');
+var r = w ? w.getBoundingClientRect() : null;
+return r ? (Math.round(r.left + window.scrollX) + ',' + Math.round(r.top + window.scrollY) + ',' + Math.round(r.width) + ',' + Math.round(r.height)) : '';
+""".strip()
 TURNSTILE_RECT_JS = """
 var w = document.querySelector('.cf-turnstile');
 var r = w ? w.getBoundingClientRect() : null;
@@ -341,6 +346,46 @@ def set_math_answer(sb, answer):
     if got != want:
         raise RuntimeError(f"数学答案未填入（期望 {want}，实际 {got!r}）")
 
+def uc_click_at(sb, x, y):
+    """按 seleniumbase 自己的 UC 流程做 OS 级点击：断开 WebDriver 再点，点完重连。
+
+    Turnstile 的挑战要在"没挂着自动化连接"的状态下点才算数（SB 的
+    uc_gui_click_captcha 也是先 disconnect 再 _uc_gui_click_x_y）。
+    我们只是把坐标来源从它的 iframe 查找换成自己算的 —— 因为新版 iframe
+    在 closed shadow root 里，它查不到。
+    """
+    driver = sb.driver
+    try:
+        from seleniumbase.core.browser_launcher import _uc_gui_click_x_y
+    except Exception as e:
+        print(f"    ⚠️ 导入 _uc_gui_click_x_y 失败（{e}）")
+        return
+    reconnect_time = 2.0
+    try:
+        from seleniumbase.core import constants as _c
+        reconnect_time = float(_c.UC.RECONNECT_TIME) + 0.2
+    except Exception:
+        pass
+    try:
+        from seleniumbase.core import page_actions
+        page_actions.switch_to_window(driver, driver.current_window_handle, 2, uc_lock=False)
+    except Exception:
+        pass
+    try:
+        driver.disconnect()
+    except Exception as e:
+        print(f"    ⚠️ disconnect 失败（{e}），直接点")
+    try:
+        _uc_gui_click_x_y(driver, x, y, timeframe=0.32)
+    except Exception as e:
+        print(f"    ⚠️ pyautogui 点击异常: {e}")
+    time.sleep(0.4)
+    try:
+        driver.reconnect(reconnect_time)
+    except Exception as e:
+        print(f"    ⚠️ reconnect 失败: {e}")
+
+
 def click_turnstile_checkbox(sb):
     """点 Turnstile 的复选框（OS 级真实鼠标点击），返回是否点了。
 
@@ -370,11 +415,11 @@ def click_turnstile_checkbox(sb):
     except Exception:
         pass
     try:
-        from seleniumbase.core.browser_launcher import get_gui_element_position, uc_gui_click_x_y
+        from seleniumbase.core.browser_launcher import get_gui_element_position
         i_x, i_y = get_gui_element_position(sb.driver, ".cf-turnstile")
         x, y = i_x + 28, i_y + 32
         print(f"    🖱️ 坐标点击 Turnstile: ({x:.0f},{y:.0f}) box={box}")
-        uc_gui_click_x_y(sb.driver, x, y)
+        uc_click_at(sb, x, y)
         return True
     except Exception as e:
         print(f"    ⚠️ 坐标点击失败（{e}），退回 uc_gui_click_captcha")
@@ -423,7 +468,7 @@ def cdp_click_turnstile(sb, dx=28, dy=32):
         return False
 
 
-def dump_turnstile_shot(sb, tag="shot"):
+def dump_turnstile_shot(sb, tag="shot", full=True):
     """截图打进日志（base64）：一张 widget 区域（页面坐标裁剪）+ 一张整屏。
 
     新版 iframe 在 closed shadow root 里，JS 读不到里面的字（"Verification failed"、
@@ -439,6 +484,8 @@ def dump_turnstile_shot(sb, tag="shot"):
         print(f"    [截图裁剪 {tag}] {(res or {}).get('data', '')}")
     except Exception as e:
         print(f"    ⚠️ 裁剪截图失败: {e}")
+    if not full:
+        return
     try:
         res = sb.driver.execute_cdp_cmd("Page.captureScreenshot", {"format": "png"})
         print(f"    [截图全屏 {tag}] {(res or {}).get('data', '')}")
@@ -460,6 +507,9 @@ def turnstile_click_until_token(sb):
             cdp_click_turnstile(sb, 28, 32)     # 没反应就换 CDP 鼠标事件再试
         else:
             cdp_click_turnstile(sb, 150, 36)    # 还没反应就点 widget 正中
+        if t == 1:
+            time.sleep(3)
+            dump_turnstile_shot(sb, "afterclick", full=False)
         for _ in range(10):
             time.sleep(TURNSTILE_POLL_STEP)
             token = sb.execute_script(TURNSTILE_TOKEN_JS)
