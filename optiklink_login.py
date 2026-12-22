@@ -274,6 +274,12 @@ TURNSTILE_MAX_RETRY = 3      # 同一张 widget 上最多点几次；被判死�
 TURNSTILE_POLL_STEP = 4       # 每轮轮询的等待秒数
 VERIFY_PAGE_ATTEMPTS = 2     # Quick Verification 页最多换几次新 widget（重载整页）
 LOGIN_FLOW_ATTEMPTS = 2      # 整条登录流程（新 Discord code + 新浏览器会话）最多跑几次
+TURNSTILE_BOX_JS = """
+var w = document.querySelector('.cf-turnstile');
+if (!w) { return ""; }
+var r = w.getBoundingClientRect();
+return Math.round(r.width) + "x" + Math.round(r.height);
+""".strip()
 TURNSTILE_DIAG_JS = r"""
 var w = document.querySelector('.cf-turnstile');
 var e = document.querySelector('input[name="cf-turnstile-response"]');
@@ -291,6 +297,7 @@ o.iframe_src = f ? String(f.src).slice(0, 120) : null;
 o.turnstile_lib = typeof window.turnstile;
 o.iframes = Array.prototype.slice.call(document.querySelectorAll('iframe')).map(function(x){ return String(x.src).slice(0, 90); });
 o.cf_res = (performance.getEntriesByType('resource') || []).filter(function(r){ return r.name.indexOf('cloudflare') >= 0; }).map(function(r){ return r.name.slice(0, 70) + ' size=' + r.transferSize + ' dur=' + Math.round(r.duration); });
+o.box = w ? (Math.round(w.getBoundingClientRect().width) + 'x' + Math.round(w.getBoundingClientRect().height)) : null;
 o.html = w ? String(w.outerHTML).slice(0, 400) : null;
 o.text = (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300);
 return JSON.stringify(o);
@@ -329,6 +336,44 @@ def set_math_answer(sb, answer):
     if got != want:
         raise RuntimeError(f"数学答案未填入（期望 {want}，实际 {got!r}）")
 
+def click_turnstile_checkbox(sb):
+    """点 Turnstile 的复选框（OS 级真实鼠标点击），返回是否点了。
+
+    新版 api.js（17ee31ac63b7 起）把挑战 iframe 塞进 closed shadow root：
+      <div class="cf-turnstile"><div><div><!-- shadow: iframe --></div><input hidden></div></div>
+    DOM 里根本没有 iframe，sb.uc_gui_click_captcha 走 switch_to_frame 失败后直接
+    return —— 一次都没点，令牌当然永远为空（日志里只剩一句"令牌未获取"）。
+    所以按 widget 的屏幕坐标点：坐标换算复用 seleniumbase 的
+    get_gui_element_position，偏移量用它给 Turnstile 用的 (+28, +32)。
+    """
+    try:
+        box = str(sb.execute_script(TURNSTILE_BOX_JS) or "")
+    except Exception:
+        box = ""
+    # 没渲染出来（0x0）就别乱点：widget 下面就是提交按钮，点到就是 Wrong Answer 页
+    try:
+        w, h = (int(v) for v in box.split("x"))
+    except Exception:
+        w, h = 0, 0
+    if w < 100 or h < 20:
+        print(f"    ⚠️ Turnstile widget 还没渲染出来（box={box or '?'}），跳过点击")
+        return False
+    try:
+        from seleniumbase.core.browser_launcher import get_gui_element_position, uc_gui_click_x_y
+        i_x, i_y = get_gui_element_position(sb.driver, ".cf-turnstile")
+        x, y = i_x + 28, i_y + 32
+        print(f"    🖱️ 坐标点击 Turnstile: ({x:.0f},{y:.0f}) box={box}")
+        uc_gui_click_x_y(sb.driver, x, y)
+        return True
+    except Exception as e:
+        print(f"    ⚠️ 坐标点击失败（{e}），退回 uc_gui_click_captcha")
+        try:
+            sb.uc_gui_click_captcha()
+        except Exception:
+            pass
+        return False
+
+
 def turnstile_click_until_token(sb):
     """在同一张 Turnstile widget 上点最多 TURNSTILE_MAX_RETRY 次，返回拿到的令牌。
 
@@ -337,7 +382,7 @@ def turnstile_click_until_token(sb):
     """
     token = ""
     for t in range(1, TURNSTILE_MAX_RETRY + 1):
-        sb.uc_gui_click_captcha()
+        click_turnstile_checkbox(sb)
         for _ in range(10):
             time.sleep(TURNSTILE_POLL_STEP)
             token = sb.execute_script(TURNSTILE_TOKEN_JS)

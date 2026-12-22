@@ -41,11 +41,15 @@ class FakeSB:
 class TestTurnstileRetry(unittest.TestCase):
     def setUp(self):
         self._sleep, self._step = m.time.sleep, m.TURNSTILE_POLL_STEP
+        self._click = m.click_turnstile_checkbox
         m.time.sleep = lambda *_a, **_k: None
         m.TURNSTILE_POLL_STEP = 0
+        # 真实点击走 seleniumbase 坐标 API（测试环境没装），这里换成假点击
+        m.click_turnstile_checkbox = lambda sb: (sb.uc_gui_click_captcha(), True)[1]
 
     def tearDown(self):
         m.time.sleep, m.TURNSTILE_POLL_STEP = self._sleep, self._step
+        m.click_turnstile_checkbox = self._click
 
     def test_first_click_success(self):
         good = "t" * 773
@@ -131,6 +135,24 @@ class TestScriptsCdpSafe(unittest.TestCase):
 
     def test_diag_regex_has_single_backslash(self):
         self.assertIn("/\\s+/g", m.TURNSTILE_DIAG_JS)
+
+
+class TestClickGuard(unittest.TestCase):
+    def test_skip_click_when_widget_not_rendered(self):
+        """widget 还是 0x0（iframe 没渲染）时绝不能点 —— 下面就是提交按钮。"""
+
+        class SB:
+            clicks = 0
+
+            def execute_script(self, _js):
+                return "0x0"
+
+            def uc_gui_click_captcha(self):
+                SB.clicks += 1
+
+        sb = SB()
+        self.assertFalse(m.click_turnstile_checkbox(sb))
+        self.assertEqual(SB.clicks, 0)
 
 
 class TestDiag(unittest.TestCase):
