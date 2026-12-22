@@ -42,14 +42,17 @@ class TestTurnstileRetry(unittest.TestCase):
     def setUp(self):
         self._sleep, self._step = m.time.sleep, m.TURNSTILE_POLL_STEP
         self._click = m.click_turnstile_checkbox
+        self._cdp_click = m.cdp_click_turnstile
         m.time.sleep = lambda *_a, **_k: None
         m.TURNSTILE_POLL_STEP = 0
         # 真实点击走 seleniumbase 坐标 API（测试环境没装），这里换成假点击
         m.click_turnstile_checkbox = lambda sb: (sb.uc_gui_click_captcha(), True)[1]
+        m.cdp_click_turnstile = lambda sb: (sb.uc_gui_click_captcha(), True)[1]
 
     def tearDown(self):
         m.time.sleep, m.TURNSTILE_POLL_STEP = self._sleep, self._step
         m.click_turnstile_checkbox = self._click
+        m.cdp_click_turnstile = self._cdp_click
 
     def test_first_click_success(self):
         good = "t" * 773
@@ -125,7 +128,8 @@ class TestScriptsCdpSafe(unittest.TestCase):
     """
 
     def test_last_line_is_trailing_return(self):
-        for name in ("TURNSTILE_TOKEN_JS", "MATH_VALUE_JS", "TURNSTILE_DIAG_JS"):
+        for name in ("TURNSTILE_TOKEN_JS", "MATH_VALUE_JS", "TURNSTILE_DIAG_JS",
+                     "TURNSTILE_BOX_JS", "TURNSTILE_RECT_JS"):
             js = getattr(m, name)
             lines = [l for l in js.strip().splitlines() if l.strip()]
             self.assertTrue(lines[-1].startswith("return "), name)
@@ -153,6 +157,14 @@ class TestClickGuard(unittest.TestCase):
         sb = SB()
         self.assertFalse(m.click_turnstile_checkbox(sb))
         self.assertEqual(SB.clicks, 0)
+
+
+class TestCdpClick(unittest.TestCase):
+    def test_cdp_click_skips_unrendered_widget(self):
+        class SB:
+            def execute_script(self, _js):
+                return "0x0"
+        self.assertFalse(m.cdp_click_turnstile(SB()))
 
 
 class TestDiag(unittest.TestCase):

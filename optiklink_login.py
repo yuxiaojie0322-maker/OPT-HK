@@ -274,17 +274,16 @@ TURNSTILE_MAX_RETRY = 3      # 同一张 widget 上最多点几次；被判死�
 TURNSTILE_POLL_STEP = 4       # 每轮轮询的等待秒数
 VERIFY_PAGE_ATTEMPTS = 2     # Quick Verification 页最多换几次新 widget（重载整页）
 LOGIN_FLOW_ATTEMPTS = 2      # 整条登录流程（新 Discord code + 新浏览器会话）最多跑几次
+# 同样要 CDP 安全：不能有提前 return，最后一行才是 return
 TURNSTILE_BOX_JS = """
 var w = document.querySelector('.cf-turnstile');
-if (!w) { return ""; }
-var r = w.getBoundingClientRect();
-return Math.round(r.width) + "x" + Math.round(r.height);
+var r = w ? w.getBoundingClientRect() : null;
+return r ? (Math.round(r.width) + 'x' + Math.round(r.height)) : '';
 """.strip()
 TURNSTILE_RECT_JS = """
 var w = document.querySelector('.cf-turnstile');
-if (!w) { return ""; }
-var r = w.getBoundingClientRect();
-return Math.round(r.left) + "," + Math.round(r.top) + "," + Math.round(r.width) + "," + Math.round(r.height);
+var r = w ? w.getBoundingClientRect() : null;
+return r ? (Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + ',' + Math.round(r.height)) : '';
 """.strip()
 TURNSTILE_DIAG_JS = r"""
 var w = document.querySelector('.cf-turnstile');
@@ -380,6 +379,33 @@ def click_turnstile_checkbox(sb):
         return False
 
 
+def cdp_click_turnstile(sb):
+    """用 CDP 的鼠标事件点 widget（viewport 坐标）。
+
+    不依赖窗口焦点和屏幕坐标换算，pyautogui 那条路没反应时用它兜底。
+    """
+    try:
+        rect = str(sb.execute_script(TURNSTILE_RECT_JS) or "")
+        x, y, w, h = (int(v) for v in rect.split(","))
+    except Exception as e:
+        print(f"    ⚠️ CDP 点击跳过（{e}）")
+        return False
+    if w < 100 or h < 20:
+        return False
+    px, py = x + 28, y + 32
+    try:
+        drv = sb.driver
+        for ev in ("mouseMoved", "mousePressed", "mouseReleased"):
+            drv.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": ev, "x": px, "y": py, "button": "left", "clickCount": 1})
+            time.sleep(0.06)
+        print(f"    🖱️ CDP 点击 Turnstile: ({px},{py}) box={w}x{h}")
+        return True
+    except Exception as e:
+        print(f"    ⚠️ CDP 点击失败（{e}）")
+        return False
+
+
 def dump_turnstile_shot(sb, tag="shot"):
     """把 Turnstile widget 那块截图成 base64 打进日志。
 
@@ -409,7 +435,10 @@ def turnstile_click_until_token(sb):
     """
     token = ""
     for t in range(1, TURNSTILE_MAX_RETRY + 1):
-        click_turnstile_checkbox(sb)
+        if t == 1:
+            click_turnstile_checkbox(sb)   # pyautogui 屏幕坐标点击（UC 原生那条路）
+        else:
+            cdp_click_turnstile(sb)        # 没反应就换 CDP 鼠标事件再试
         for _ in range(10):
             time.sleep(TURNSTILE_POLL_STEP)
             token = sb.execute_script(TURNSTILE_TOKEN_JS)
