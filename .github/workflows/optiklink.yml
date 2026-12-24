@@ -174,8 +174,12 @@ jobs:
           import json
           c = json.load(open("/tmp/xray_config.json"))
           ob = c["outbounds"][0]
-          vn = ob["settings"]["vnext"][0]
-          vn["users"][0]["id"] = "***"
+          st = ob["settings"]
+          if "vnext" in st:                      # 旧嵌套格式
+              st["vnext"][0]["users"][0]["id"] = "***"
+          else:                                   # Xray >= 26.12.22 扁平格式
+              if "id" in st:
+                  st["id"] = "***"
           rs = ob["streamSettings"].get("realitySettings", {})
           if rs.get("publicKey"):
               rs["publicKey"] = "***"
