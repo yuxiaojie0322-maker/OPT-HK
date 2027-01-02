@@ -74,7 +74,8 @@ def keepalive_only():
     print("\n========== 仅保活（今天不登录） ==========")
     info = {"logged_in": False, "username": "N/A",
             "expire_date": EXPIRE_DATE_RAW or load_expiry(),
-            "expire_note": "", "running_servers": "N/A"}
+            "expire_note": "", "running_servers": "N/A",
+            "keepalive_only": True}
     try:
         server_result = check_and_start_server(panel_session())
     except Exception as e:
@@ -1219,7 +1220,12 @@ def check_and_start_server(session):
 # ─────────────────────────────────────────────────────────────
 def build_report(info, server_result):
     now = datetime.now(timezone.utc)
-    status = "✅ 登录成功" if info["logged_in"] else "❌ 登录失败"
+    if info["logged_in"]:
+        status = "✅ 登录成功"
+    elif info.get("keepalive_only"):
+        status = "✅ 保活成功（今日免登录）"
+    else:
+        status = "❌ 登录失败"
     days_left = "N/A"
     try:
         # 用「日期差」而不是「时间戳差」：原来用 midnight 的到期时间减当前时间，
@@ -1232,7 +1238,7 @@ def build_report(info, server_result):
     lines = [
         f"## OptikLink 自动登录报告",
         f"**状态**: {status}",
-        f"**用户名**: {info['username']}",
+        *([] if info.get("keepalive_only") else [f"**用户名**: {info['username']}"]),
         f"**服务到期**: {info['expire_date']}" + (f"（{info['expire_note']}）" if info.get("expire_note") else ""),
         f"**剩余天数**: {days_left} 天",
         f"**执行时间**: {now.strftime('%Y-%m-%d %H:%M:%S')} UTC",
